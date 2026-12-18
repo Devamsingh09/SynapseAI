@@ -1,12 +1,12 @@
 {
   "rewrites": [
-    { "source": "/auth/:path*", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/auth/:path*" },
-    { "source": "/thread/:path*", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/thread/:path*" },
-    { "source": "/threads", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/threads" },
-    { "source": "/voice/:path*", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/voice/:path*" },
-    { "source": "/upload", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/upload" },
-    { "source": "/chat/:path*", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/chat/:path*" },
-    { "source": "/health", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/health" },
-    { "source": "/feedback", "destination": "https://thakurdev09-synapse-ai-backend.hf.space/feedback" }
+    { "source": "/auth/:path*", "destination": "https://52-63-109-34.sslip.io/auth/:path*" },
+    { "source": "/thread/:path*", "destination": "https://52-63-109-34.sslip.io/thread/:path*" },
+    { "source": "/threads", "destination": "https://52-63-109-34.sslip.io/threads" },
+    { "source": "/voice/:path*", "destination": "https://52-63-109-34.sslip.io/voice/:path*" },
+    { "source": "/upload", "destination": "https://52-63-109-34.sslip.io/upload" },
+    { "source": "/chat/:path*", "destination": "https://52-63-109-34.sslip.io/chat/:path*" },
+    { "source": "/health", "destination": "https://52-63-109-34.sslip.io/health" },
+    { "source": "/feedback", "destination": "https://52-63-109-34.sslip.io/feedback" }
   ]
 }

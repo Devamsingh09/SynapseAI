@@ -1,0 +1,7 @@
+{$SITE_ADDRESS} {
+	encode gzip
+	reverse_proxy backend:7860 {
+		# Send streamed chat (SSE) tokens immediately instead of buffering.
+		flush_interval -1
+	}
+}

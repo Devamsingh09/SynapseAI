@@ -1,0 +1,35 @@
+# Synapse AI backend on a single EC2 host: FastAPI container + Caddy (automatic HTTPS).
+# Run from this folder:  docker compose up -d --build
+# Needs: ../../backend/.env (app secrets) and ./.env with SITE_ADDRESS=<host name>.
+
+services:
+  backend:
+    build: ../../backend
+    env_file: ../../backend/.env
+    environment:
+      # Forced here so the server never falls back to local-dev values.
+      DATA_DIR: /data
+      KEEPALIVE_ENABLED: "false"
+    volumes:
+      - synapse-data:/data
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?Set SITE_ADDRESS in deploy/aws/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  synapse-data:   # auth.db + chatbot.db — survives rebuilds and redeploys
+  caddy-data:     # TLS certificates
+  caddy-config:
