@@ -1,88 +1,142 @@
-# Synapse AI — Merged Project
+# SynapseAI
 
-This package merges the real, currently-deployed backend (from the Hugging Face
-Space `ThakurDev09/synapse-ai-backend`) with the frontend from GitHub
-(`Devamsingh09/SynapseAI`). No code was changed — this is a clean, as-is copy
-of both, just combined into one folder so they're easy to run together locally.
+An AI assistant that picks the right tool for a question, checks whether it has found enough to answer, and streams the reply as it is written. It runs on the web and on Android, with text and voice.
 
+**[Open the live app](https://synapse-ai-orcin.vercel.app)** · **[Download the Android app](https://github.com/Devamsingh09/SynapseAI/releases/download/android-latest/SynapseAI.apk)**
+
+## Features
+
+- **Tool-using agent.** A LangGraph agent chooses from 10 tools: web search, PDF search, weather, stocks, currency conversion, Wikipedia, GitHub search, IP location, calculator, and date and time.
+- **Evidence check.** When a tool fails, a question has several parts, or several tools were used, a small model looks for what is still missing before the agent answers.
+- **Live streaming.** Replies appear as they are generated, and you can stop one midway and keep the partial answer.
+- **Filtered web search.** Results are cleaned, split into passages, scored for relevance and de-duplicated, so the model only reads the useful parts.
+- **Conversation memory.** Chats are saved per user, and older messages are folded into a running summary.
+- **Voice mode.** Speak your question and hear the answer read aloud.
+- **File uploads.** Ask about a PDF, a Word document or an image.
+- **Accounts.** Email and password login, with email verification by code or link, and password reset.
+
+## Architecture
+
+![SynapseAI architecture: the browser and Android app connect through Vercel to a FastAPI backend on AWS EC2. The backend runs a LangGraph agent that uses Groq models, 10 tools, SQLite and FAISS, and streams the answer back.](docs/architecture.png)
+
+1. You send a message from the browser or the Android app.
+2. Vercel serves the React app and forwards API calls to the backend over HTTPS.
+3. FastAPI checks your login and that the chat belongs to you, then starts the agent.
+4. The chat model answers directly or calls a tool. If the results may be incomplete, the evidence check tells the model what is missing.
+5. The answer streams back using Server-Sent Events.
+
+The agent always finishes. Each turn allows at most 2 evidence checks and 4 tool results; after that, a model with no tools attached has to write the final answer. See [docs/ADAPTIVE_LOOP.md](docs/ADAPTIVE_LOOP.md) for the full design.
+
+## Tech stack
+
+| Part | Built with |
+|---|---|
+| Frontend | React 18, hosted on Vercel |
+| Backend | Python, FastAPI, hosted on AWS EC2 with Docker and Caddy |
+| Agent | LangGraph and LangChain |
+| Models (on Groq) | `gpt-oss-120b` for answers, `gpt-oss-20b` for checks and summaries, Qwen as backup and for images |
+| Search | Tavily for the web; FAISS and MiniLM embeddings for the PDF |
+| Storage | SQLite |
+| Login | bcrypt passwords and a JWT in an HttpOnly cookie |
+| Android | Java WebView app, built by GitHub Actions |
+
+## Run it locally
+
+You need Python 3.11 or newer, Node.js 20 or newer, [Git LFS](https://git-lfs.com), and free API keys from [Groq](https://console.groq.com) and [Tavily](https://tavily.com). The commands below are for Windows PowerShell.
+
+### 1. Get the code
+
+```powershell
+git clone https://github.com/Devamsingh09/SynapseAI.git
+cd SynapseAI
+git lfs install
+git lfs pull
 ```
-synapse-ai-final/
-├── backend/            FastAPI + LangGraph agent (Groq-based, unmodified)
-├── frontend/            React app (the active frontend, talks to backend on :8000)
-├── streamlit_legacy/    Older Streamlit UI (imports chatbot_backend directly — not wired to the API)
-└── Ethics of Data Science- Chapter10.pdf   (source doc for the RAG tool)
-```
 
-## 1. Backend setup
+The PDF search index is stored in Git LFS. Without `git lfs pull`, the backend fails to start with an `UnpicklingError`.
+
+### 2. Start the backend
 
 ```powershell
 cd backend
-python -m venv venv
-.\venv\Scripts\Activate.ps1
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
-
-Copy `.env.example` to `.env` and fill in your real keys:
-```powershell
 copy .env.example .env
 ```
-Then edit `.env`:
-```
-GROQ_API_KEY=gsk_your_real_key
-TAVILY_API_KEY=your_real_key
-```
 
-Run it:
+Edit `backend/.env`:
+
+| Setting | What to enter |
+|---|---|
+| `GROQ_API_KEY` | Your Groq key |
+| `TAVILY_API_KEY` | Your Tavily key |
+| `JWT_SECRET` | A long random value. Generate one with `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `RESEND_API_KEY` | Leave it empty, so emails are printed in the terminal instead of sent |
+| `GITHUB_TOKEN` | Leave it empty, or enter your own token for higher GitHub search limits |
+
+Then start the server:
+
 ```powershell
 uvicorn main:app --reload
 ```
-Confirm it's healthy: open `http://127.0.0.1:8000/health` — should show `"ok": true`.
 
-## 2. Frontend setup (React — this is the active UI)
+The first start downloads the embedding model, so it takes longer. When it is ready, http://localhost:8000/health shows `"ok": true`.
 
-Open a **second terminal**:
+### 3. Start the frontend
+
+In a second terminal, from the `SynapseAI` folder:
+
 ```powershell
-cd frontend
+"REACT_APP_API_URL=http://localhost:8000" | Out-File -Encoding ascii .env
 npm install
 npm start
 ```
-This starts the React dev server on `http://localhost:3000`, proxying API calls to
-`http://localhost:8000` (see `package.json` → `"proxy"` and `src/apiConfig.js`) —
-so the backend must already be running from step 1.
 
-Open `http://localhost:3000` in your browser and send a test message.
+Open http://localhost:3000 and create an account. The 6-digit verification code appears in the backend terminal, inside the printed email.
 
-## 3. (Optional) Legacy Streamlit UI
+## Tests
 
-This older UI imports `chatbot_backend` directly rather than calling the API —
-it's a separate, standalone entry point, not currently wired to `main.py`.
-Only use this if you specifically want to test the LangGraph agent without the
-FastAPI/React stack:
-```powershell
-cd streamlit_legacy
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-copy ..\backend\.env .env
-streamlit run streamlit_app.py
-```
-(It needs the same `.env` as the backend, plus access to `faiss_ethics_ch10/` —
-copy that folder in if you go this route, since it currently only exists under `backend/`.)
-
-## Testing the backend directly (no frontend needed)
-
-With the backend running, from a **second** terminal:
 ```powershell
 cd backend
-.\venv\Scripts\Activate.ps1
-curl.exe http://127.0.0.1:8000/health
+.\.venv\Scripts\Activate.ps1
+python -m pytest -q
 ```
-Should return `{"ok":true,"groq_configured":true,...}`.
 
-For a full chat test, create `test.json`:
-```powershell
-'{"thread_id":"test1","message":"hello, who are you"}' | Out-File -Encoding utf8 test.json
-curl.exe -N -X POST http://127.0.0.1:8000/chat/stream -H "Content-Type: application/json" --data "@test.json"
+The suite has 112 tests. They cover the agent loop and its limits, stopping a reply, web search filtering, login codes, chat titles, feedback and email sending.
+
+## Project structure
+
 ```
-You should see a stream of `data: {"token": "..."}` lines ending in `data: [DONE]`.
-(Swagger's `/docs` "Try it out" won't render this stream properly — use curl or the actual frontend to test `/chat/stream`.)
+SynapseAI/
+├── src/                 React app
+├── public/              Static files for the React app
+├── backend/             FastAPI server, agent, tools and tests
+│   ├── main.py              API routes
+│   ├── chatbot_backend.py   Agent graph, models and memory
+│   ├── adaptive_loop.py     Evidence check and its limits
+│   ├── tools.py             The agent's tools
+│   ├── web_search_service.py   Web search filtering
+│   └── auth.py              Accounts and login
+├── android/             Android app
+├── deploy/aws/          Docker and Caddy setup for EC2
+├── docs/                Design notes and the architecture image
+├── streamlit_legacy/    Older Streamlit interface, no longer used
+└── vercel.json          Forwards API calls to the backend
+```
+
+## Deployment
+
+- **Backend:** follow [deploy/aws/README.md](deploy/aws/README.md) to run it on an EC2 server.
+- **Frontend:** Vercel redeploys it on every push to `main`. Set the backend address in [vercel.json](vercel.json).
+- **Android:** GitHub Actions builds a new APK when `android/` changes. See [android/README.md](android/README.md).
+
+## Current limits
+
+- PDF search covers one built-in document, a chapter on data science ethics. Text from files you upload is added to the chat instead of the search index.
+- The backend runs as a single server process. Running several would need a shared database such as Postgres, and Redis for locks and stop signals.
+- After a page reload, long chats show only recent messages, because older ones are kept as a summary.
+
+## Author
+
+Built by Devam Singh · [GitHub](https://github.com/Devamsingh09)
