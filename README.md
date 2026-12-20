@@ -25,6 +25,10 @@ An AI assistant that picks the right tool for a question, checks whether it has 
 4. The chat model answers directly or calls a tool. If the results may be incomplete, the evidence check tells the model what is missing.
 5. The answer streams back using Server-Sent Events.
 
+### How the agent works
+
+![How the SynapseAI agent works: the chat model answers or calls one of 10 tools. After each tool result the agent returns to the model, runs an evidence check, or is forced to give a final answer when the limit is reached. Long chats are then summarised into memory.](docs/agent-architecture.png)
+
 The agent always finishes. Each turn allows at most 2 evidence checks and 4 tool results; after that, a model with no tools attached has to write the final answer. See [docs/ADAPTIVE_LOOP.md](docs/ADAPTIVE_LOOP.md) for the full design.
 
 ## Tech stack
