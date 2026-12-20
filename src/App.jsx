@@ -7,12 +7,12 @@ import { v4 as uuid } from "uuid";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import {
   createVoiceSession,
-  extractNewSpeechChunks,
   isVoiceSupported,
   setActiveVoice,
   readAloud,
   stopReadAloud,
 } from "./voiceChat";
+import { extractNewSpeechChunks } from "./speechText";
 import { API_BASE } from "./apiConfig";
 import { AuthProvider, useAuth } from "./AuthContext";
 import { LoginPage, SignupPage, VerifyEmailPage, ForgotPasswordPage, ResetPasswordPage } from "./AuthPages";
@@ -61,8 +61,9 @@ const api = {
     })),
 
   deleteThread: (tid) => fetch(`${BASE}/thread/${tid}`, { method: "DELETE", credentials: "include" }),
-  stopChat:     (tid) => fetch(`${BASE}/chat/stop`, {
+  stopChat:     (tid, signal) => fetch(`${BASE}/chat/stop`, {
     method: "POST",
+    signal,
     credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ thread_id: tid }),
@@ -933,16 +934,40 @@ const Message = React.memo(function Message({
 // ═══════════════════════════════════════════════════════
 // COMPOSER
 // ═══════════════════════════════════════════════════════
-function VoiceStatusBar({ voiceMode, listening, speaking, onStop, voiceOptions, selectedVoice, onVoiceChange }) {
-  if (!voiceMode) return null;
-  let label;
-  if (listening) label = "Listening…";
-  else if (speaking) label = "Speaking… tap the mic to interrupt";
-  else label = "Standing by — listening again shortly after the reply";
+const VOICE_LABELS = {
+  starting: "Starting the microphone…",
+  listening: "Listening — go ahead",
+  hearing: "Hearing you…",
+  transcribing: "Got it…",
+  thinking: "Thinking…",
+  speaking: "Speaking…",
+  standby: "Standing by — listening again shortly after the reply",
+};
+
+function VoiceStatusBar({ phase, levelRef, onInterrupt, onStop, sensitivity, onSensitivityChange, voiceOptions, selectedVoice, onVoiceChange }) {
+  if (phase === "off") return null;
+  const listening = phase === "listening" || phase === "hearing";
+  const speaking = phase === "speaking";
   return (
-    <div className="voice-status-bar" role="status">
+    <div className="voice-status-bar">
       <span className={`voice-pulse ${listening ? "listen" : speaking ? "speak" : ""}`} aria-hidden="true" />
-      <span className="voice-status-text">{label}</span>
+      <span className="voice-status-text" role="status">{VOICE_LABELS[phase]}</span>
+      <span className="voice-level" ref={levelRef} aria-hidden="true" />
+      {(speaking || phase === "thinking") && (
+        <button type="button" className="btn-ghost small" onClick={onInterrupt}>Interrupt</button>
+      )}
+      <label className="sr-only" htmlFor="voice-sensitivity">Microphone sensitivity</label>
+      <select
+        id="voice-sensitivity"
+        className="voice-select"
+        value={sensitivity}
+        onChange={e => onSensitivityChange(e.target.value)}
+        title="Microphone sensitivity — lower it in noisy places"
+      >
+        <option value="low">Low sensitivity</option>
+        <option value="normal">Normal sensitivity</option>
+        <option value="high">High sensitivity</option>
+      </select>
       <label className="sr-only" htmlFor="voice-select">Voice</label>
       <select
         id="voice-select"
@@ -1070,9 +1095,12 @@ function ChatApp() {
   const [announce,    setAnnounce]    = useState("");          // screen-reader live region
   const [showJump,    setShowJump]    = useState(false);
   const [readingIdx,  setReadingIdx]  = useState(null);
-  const [voiceMode,   setVoiceMode]   = useState(false);
-  const [listening,   setListening]   = useState(false);
-  const [speaking,    setSpeaking]    = useState(false);
+  const [voicePhase,  setVoicePhase]  = useState("off");
+  const voiceMode = voicePhase !== "off";
+  const listening = voicePhase === "listening" || voicePhase === "hearing";
+  const speaking  = voicePhase === "speaking";
+  const [pendingVoice, setPendingVoice] = useState(null); // spoken message waiting for the previous answer to stop
+  const [sensitivity,  setSensitivity]  = useState(() => readPref("synapse_mic_sensitivity", "normal"));
   const [voiceError,  setVoiceError]  = useState(null);
   const [voiceOptions,  setVoiceOptions]  = useState([]);
   const [selectedVoice, setSelectedVoice] = useState(() => readPref("synapse_voice", "browser"));
@@ -1250,22 +1278,30 @@ function ChatApp() {
   useEffect(() => {
     voiceRef.current = createVoiceSession({
       onTranscript: (text) => {
-        setInput(text);
-        sendRef.current?.(text, { fromVoice: true });
+        // The stop must reach the server before the new message does, or it
+        // would stop the new answer instead of the old one.
+        Promise.resolve(stopAnswerRef.current()).then(() => setPendingVoice({ text }));
       },
-      onListeningChange: setListening,
-      onSpeakingChange: setSpeaking,
+      onPhaseChange: setVoicePhase,
+      // Set directly: about 30 updates a second shouldn't re-render the chat.
+      onLevel: (level) => voiceLevelRef.current?.style.setProperty("--level", level.toFixed(2)),
       onError: (msg) => setVoiceError(msg),
     });
     return () => voiceRef.current?.exitVoiceMode();
   }, []);
 
+  useEffect(() => {
+    voiceRef.current?.setSensitivity(sensitivity);
+    writePref("synapse_mic_sensitivity", sensitivity);
+  }, [sensitivity]);
+
   // Stop any "Read aloud" when leaving the chat screen.
   useEffect(() => () => stopReadAloud(), []);
 
   const sendRef = useRef(null);
-  const abortRef = useRef(null);          // AbortController of the in-flight answer
-  const stopRequestedRef = useRef(false); // distinguishes Stop from a voice interruption
+  const answerRef = useRef(null);         // in-flight answer: { controller, threadId }
+  const stoppingRef = useRef(null);       // promise of the latest /chat/stop request
+  const voiceLevelRef = useRef(null);
 
   // Mobile drawer close — returns focus to the menu button that opened it.
   const closeSidebar = useCallback(() => {
@@ -1360,13 +1396,13 @@ function ChatApp() {
     stopReading();
     voiceRef.current?.interrupt();
     // One controller per answer: Stop aborts it; in voice mode, the voice
-    // session's own interrupt signal (user starts speaking) aborts it too.
+    // session's own interrupt signal (user starts speaking) stops it too.
     const controller = new AbortController();
-    const voiceSignal = fromVoice ? voiceRef.current?.newAbortSignal() : undefined;
-    voiceSignal?.addEventListener("abort", () => controller.abort());
     const signal = controller.signal;
-    abortRef.current = controller;
-    stopRequestedRef.current = false;
+    const answer = { controller, threadId };
+    answerRef.current = answer;
+    const voiceSignal = fromVoice ? voiceRef.current?.newAbortSignal() : undefined;
+    voiceSignal?.addEventListener("abort", () => stopAnswerRef.current());
 
     setInput("");
     setVoiceError(null);
@@ -1452,14 +1488,14 @@ function ChatApp() {
           act.steps.push({ key: status, start: now, end: null });
           act.writing = false;
           publishActivity();
-          if (fromVoice && status === "using_tools") voiceRef.current?.speakStatus("One moment.");
+          if (fromVoice && status === "using_tools") voiceRef.current?.enqueueSpeech("One moment.");
         },
         { signal, voice: fromVoice }
       );
 
       if (fromVoice && voiceRef.current && full) {
-        const tail = ttsBufferRef.current.slice(spokenUpTo).trim();
-        if (tail.length >= 8) voiceRef.current.enqueueSpeech(tail);
+        const { chunks } = extractNewSpeechChunks(ttsBufferRef.current, spokenUpTo, { flush: true });
+        for (const s of chunks) voiceRef.current.enqueueSpeech(s);
       }
 
       // An empty answer is a recoverable error, not a blank bubble.
@@ -1474,10 +1510,10 @@ function ChatApp() {
       say("Response complete.");
     } catch (err) {
       if (err.name === "AbortError") {
-        // Stop: keep whatever was already shown. (A voice interruption
-        // discards it — the user is already saying something new.)
+        // Stopped or interrupted by voice: keep whatever was already shown,
+        // as the backend does too.
         const partial = streamRef.current;
-        if (stopRequestedRef.current && partial.trim()) {
+        if (partial.trim()) {
           const stopped = { role: "assistant", content: partial, activity: finishActivity() };
           setMessages(p => {
             const updated = [...p, stopped];
@@ -1485,7 +1521,7 @@ function ChatApp() {
             return updated;
           });
         }
-        if (stopRequestedRef.current) say("Generation stopped.");
+        say("Generation stopped.");
         return;
       }
       // Keep the user's input: put the text — and attachment — back in the
@@ -1502,12 +1538,12 @@ function ChatApp() {
         return updated;
       });
       say("The response failed.");
-      if (fromVoice) voiceRef.current?.speakStatus("Sorry, something went wrong.");
+      if (fromVoice) voiceRef.current?.enqueueSpeech("Sorry, something went wrong.");
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
+      if (answerRef.current === answer) answerRef.current = null;
       if (renderFrame !== null) cancelAnimationFrame(renderFrame);
       setStreaming(false); setStreamMsg(""); setActivity(null); streamRef.current = "";
-      if (fromVoice) voiceRef.current?.notifyAssistantTurnComplete();
+      if (fromVoice) voiceRef.current?.notifyAssistantTurnComplete(voiceSignal);
       if (!fromVoice) {
         // Re-focus the input — a disabled→enabled textarea doesn't regain
         // browser focus automatically.
@@ -1521,12 +1557,33 @@ function ChatApp() {
   // Stop generating: the UI stops at once (abort), and the backend is told
   // explicitly too — proxies (Vercel/HF) don't always pass a disconnect on, and
   // without it the model and tools would keep running and burning quota.
+  // Returns a promise that settles once the backend knows (or after 1.5 s).
+  const stopAnswer = useCallback(() => {
+    const answer = answerRef.current;
+    if (answer && !answer.controller.signal.aborted) {
+      const limit = new AbortController();
+      const timer = setTimeout(() => limit.abort(), 1500);
+      stoppingRef.current = api.stopChat(answer.threadId, limit.signal)
+        .catch(() => { /* the abort below still ends it locally */ })
+        .finally(() => clearTimeout(timer));
+      answer.controller.abort();
+    }
+    return stoppingRef.current;
+  }, []);
+  const stopAnswerRef = useRef(stopAnswer);
+
+  // Stop button, and Interrupt in voice mode: also silences the spoken answer.
   const stopGeneration = useCallback(() => {
-    if (!abortRef.current) return;
-    stopRequestedRef.current = true;
-    api.stopChat(threadId).catch(() => { /* the abort below still ends it locally */ });
-    abortRef.current.abort();
-  }, [threadId]);
+    voiceRef.current?.interruptAndListen();
+    stopAnswer();
+  }, [stopAnswer]);
+
+  // Send what was said as soon as the interrupted answer has wound down.
+  useEffect(() => {
+    if (!pendingVoice || streaming) return;
+    setPendingVoice(null);
+    sendRef.current(pendingVoice.text, { fromVoice: true });
+  }, [pendingVoice, streaming]);
 
   // Message actions — stable callbacks (read state through refs) so memoized
   // messages don't re-render on every streaming frame.
@@ -1561,19 +1618,14 @@ function ChatApp() {
     stopReading();
     if (v.isVoiceMode()) {
       v.exitVoiceMode();
-      setVoiceMode(false);
     } else {
-      v.enterVoiceMode();
-      setVoiceMode(true);
       setVoiceError(null);
+      v.enterVoiceMode();
     }
   }, [voiceSupported, stopReading]);
 
   const handleStopVoice = useCallback(() => {
     voiceRef.current?.exitVoiceMode();
-    setVoiceMode(false);
-    setListening(false);
-    setSpeaking(false);
   }, []);
 
   const handleFileSelect = useCallback(async (e) => {
@@ -1658,10 +1710,12 @@ function ChatApp() {
 
   const voiceBar = (
     <VoiceStatusBar
-      voiceMode={voiceMode}
-      listening={listening}
-      speaking={speaking}
+      phase={voicePhase}
+      levelRef={voiceLevelRef}
+      onInterrupt={stopGeneration}
       onStop={handleStopVoice}
+      sensitivity={sensitivity}
+      onSensitivityChange={setSensitivity}
       voiceOptions={voiceOptions}
       selectedVoice={selectedVoice}
       onVoiceChange={setSelectedVoice}

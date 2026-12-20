@@ -7,3 +7,5 @@ node_modules
 backend.zip
 *.db-shm
 *.db-wal
+# copied from node_modules by scripts/copy-vad-assets.js
+/public/vad

@@ -1,19 +1,22 @@
 /**
  * Voice layer for Synapse AI — same chat pipeline as text (POST /chat/stream).
- * STT: Web Speech API (browser)
- * TTS: Web Speech Synthesis API (browser) — fast, works on Vercel/HF deploy, no backend call
+ * VAD: Silero, in the browser (vad.js) — decides when you start and stop
+ *      talking, including while the assistant is speaking
+ * STT: transcriber.js — Web Speech API for now
+ * TTS: Web Speech Synthesis API (browser) or server voices (speechAudio.js);
+ *      speechText.js splits answers into pieces to speak
  */
 
-import { API_BASE } from "./apiConfig";
+import { fetchSpeech, playSpeech, suspendAudio } from "./speechAudio";
+import { splitForSpeech, stripMarkdownForSpeech } from "./speechText";
+import { createVad, isVadSupported, vadOptions } from "./vad";
+import { createWebSpeechTranscriber } from "./transcriber";
 
-const SENTENCE_RE = /[^.!?]+[.!?]+(?:\s|$)/g;
-const MIN_CHUNK_LEN = 6;
-const CLAUSE_BREAK_LEN = 40;
 const LISTEN_RESUME_DELAY_MS = 1200;
 
 let preferredVoice = null;
 let activeVoiceId = "browser"; // "browser" = Web Speech API; anything else = edge-tts voice id
-let currentAudio = null;
+let currentAudio = null;       // server-voice clip being played (see playSpeech)
 
 // Server voices (POST /voice/tts → edge-tts) can fail when Microsoft's
 // service rejects the server (e.g. an outdated edge-tts gets HTTP 403).
@@ -50,29 +53,93 @@ export function getActiveVoice() {
   return activeVoiceId;
 }
 
-function speakEdge(text) {
-  return new Promise(async (resolve, reject) => {
-    const clean = stripMarkdownForSpeech(text);
-    if (!clean) { resolve(); return; }
-    try {
-      const res = await fetch(`${API_BASE}/voice/tts`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: clean, voice: activeVoiceId }),
-      });
-      if (!res.ok) throw new Error(`TTS request failed (${res.status})`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      currentAudio = audio;
-      audio.onended = () => { URL.revokeObjectURL(url); currentAudio = null; resolve(); };
-      audio.onerror = () => { URL.revokeObjectURL(url); currentAudio = null; reject(new Error("Speech playback failed")); };
-      await audio.play();
-    } catch (e) {
-      currentAudio = null;
-      reject(e);
+function serverVoiceAvailable() {
+  return activeVoiceId !== "browser" && Date.now() >= serverTtsRetryAt;
+}
+
+function loadSpeech(text, signal) {
+  return fetchSpeech(stripMarkdownForSpeech(text), activeVoiceId, signal);
+}
+
+// Plays one piece fetched by loadSpeech. `signal` stops it at any point and
+// resolves the promise; `ready` can delay it (used while the user is talking).
+async function speakServer(text, clip, { signal, ready } = {}) {
+  let buffer;
+  try {
+    buffer = await clip;
+  } catch (e) {
+    if (signal?.aborted) return;
+    throw e;
+  }
+  await ready?.();
+  if (signal?.aborted) return;
+
+  const audio = playSpeech(buffer);
+  const onAbort = () => audio.stop();
+  signal?.addEventListener("abort", onAbort);
+  currentAudio = audio;
+  rememberSpoken(stripMarkdownForSpeech(text));
+  await audio.done;
+  signal?.removeEventListener("abort", onAbort);
+  if (currentAudio === audio) currentAudio = null;
+  lastAudibleAt = Date.now();
+}
+
+// ── What the assistant said most recently ──────────────────────────────────
+// The microphone can pick up the assistant's own voice from the speakers.
+// Comparing what was heard with what was just spoken stops the assistant from
+// interrupting or answering itself.
+const ECHO_WINDOW_MS = 1000;
+const ECHO_MATCH = 0.75;
+// One word is usually too little to tell speech from a misheard echo. These
+// are the single words people use to cut someone off.
+const INTERRUPT_WORDS = new Set(["stop", "wait", "no", "hey", "okay", "ok", "hold", "enough", "cancel", "pause", "quiet"]);
+
+let lastAudibleAt = 0;
+let spokenRecently = [];
+
+function rememberSpoken(text) {
+  spokenRecently = [...spokenRecently.slice(-2), text];
+}
+
+function wordsOf(text) {
+  return text.toLowerCase().replace(/['’]/g, "").match(/[\p{L}\p{M}\p{N}]+/gu) || [];
+}
+
+// True when most of the heard words appear, in the same order, in `spoken`.
+export function isEcho(heard, spoken = spokenRecently.join(" ")) {
+  const a = wordsOf(heard);
+  const b = wordsOf(spoken);
+  if (!a.length || !b.length) return false;
+  let previous = new Array(b.length + 1).fill(0);
+  for (const word of a) {
+    const row = [0];
+    for (let j = 0; j < b.length; j++) {
+      row.push(word === b[j] ? previous[j] + 1 : Math.max(previous[j + 1], row[j]));
     }
-  });
+    previous = row;
+  }
+  return previous[b.length] / a.length >= ECHO_MATCH;
+}
+
+// Drops a leading stretch of the assistant's own words, for when its voice and
+// the user's ended up in one utterance. Short overlaps are left alone: people
+// do repeat a few words of what they just heard.
+const MIN_ECHO_PREFIX = 4;
+
+export function withoutEcho(heard, spoken = spokenRecently.join(" ")) {
+  if (isEcho(heard, spoken)) return "";
+  const said = ` ${wordsOf(spoken).join(" ")} `;
+  const tokens = heard.trim().split(/\s+/);
+  let n = 0;
+  while (n < tokens.length && said.includes(` ${wordsOf(tokens.slice(0, n + 1).join(" ")).join(" ")} `)) n += 1;
+  return n >= MIN_ECHO_PREFIX ? tokens.slice(n).join(" ") : heard;
+}
+
+export function isInterruption(heard, spoken) {
+  const words = wordsOf(withoutEcho(heard, spoken));
+  if (!words.length) return false;
+  return words.length > 1 || INTERRUPT_WORDS.has(words[0]);
 }
 
 function loadPreferredVoice() {
@@ -99,76 +166,23 @@ export function isVoiceSupported() {
   );
 }
 
-export function extractNewSpeechChunks(buffer, spokenUpTo) {
-  const slice = buffer.slice(spokenUpTo);
-  const chunks = [];
-  let offset = 0;
-
-  SENTENCE_RE.lastIndex = 0;
-  let match;
-  while ((match = SENTENCE_RE.exec(slice)) !== null) {
-    const raw = match[0];
-    const s = raw.trim();
-    if (!/[.!?]$/.test(s)) break;
-    if (s.length < MIN_CHUNK_LEN) continue;
-    chunks.push(s);
-    offset = match.index + raw.length;
-  }
-
-  if (chunks.length > 0) {
-    return { chunks, newSpokenUpTo: spokenUpTo + offset };
-  }
-
-  const clause = slice.match(new RegExp(`^(.{${CLAUSE_BREAK_LEN},}?[,;])\\s+`));
-  if (clause) {
-    const s = clause[1].trim();
-    if (s.length >= CLAUSE_BREAK_LEN) {
-      return { chunks: [s], newSpokenUpTo: spokenUpTo + clause[0].length };
-    }
-  }
-
-  return { chunks: [], newSpokenUpTo: spokenUpTo };
-}
-
-export function extractNewSentences(buffer, spokenUpTo) {
-  return extractNewSpeechChunks(buffer, spokenUpTo);
-}
-
-export function stripMarkdownForSpeech(text) {
-  if (!text) return "";
-  return text
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/#{1,6}\s*/g, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/^[-*+]\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 function isSynthSpeaking() {
   return !!window.speechSynthesis?.speaking || !!window.speechSynthesis?.pending || !!currentAudio;
 }
 
-function stopSpeaking() {
-  window.speechSynthesis?.cancel();
-  if (currentAudio) {
-    currentAudio.pause();
-    currentAudio = null;
-  }
+// Sound is coming out of the speakers (a paused answer is not audible).
+function isAudible() {
+  return !!window.speechSynthesis?.speaking || (!!currentAudio && !currentAudio.paused);
 }
 
-function speakBrowser(text, voiceOverride = null) {
+function speakBrowser(text, voiceOverride = null, { signal } = {}) {
   return new Promise((resolve, reject) => {
     if (!window.speechSynthesis) {
       reject(new Error("Speech synthesis not supported in this browser."));
       return;
     }
     const clean = stripMarkdownForSpeech(text);
-    if (!clean) {
+    if (!clean || signal?.aborted) {
       resolve();
       return;
     }
@@ -179,59 +193,59 @@ function speakBrowser(text, voiceOverride = null) {
     u.pitch = 1;
     u.lang = voice?.lang || "en-US";
     if (voice) u.voice = voice;
-    u.onend = () => resolve();
-    u.onerror = () => reject(new Error("Speech playback failed"));
+    const finish = (error) => {
+      signal?.removeEventListener("abort", onAbort);
+      lastAudibleAt = Date.now();
+      if (error) reject(error); else resolve();
+    };
+    const onAbort = () => { window.speechSynthesis.cancel(); finish(); };
+    signal?.addEventListener("abort", onAbort);
+    u.onend = () => finish();
+    // Stopping speech on purpose is reported as an error too; it isn't one.
+    u.onerror = (e) => finish(
+      e.error === "canceled" || e.error === "interrupted" ? null : new Error("Speech playback failed")
+    );
+    rememberSpoken(clean);
     window.speechSynthesis.speak(u);
   });
 }
 
 // ── "Read aloud" for a single answer (message action) ──────────────────────
 // Speaks with the voice picked in voice settings (server voice, falling back
-// to the browser like voice mode does). Text is split into ≤450-char chunks:
-// the server caps one TTS request at 500 chars, and some browsers cut long
-// utterances short.
-let readAloudToken = 0;
-
-function splitForSpeech(text, max = 450) {
-  const clean = stripMarkdownForSpeech(text);
-  const sentences = clean.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) || [clean];
-  const chunks = [];
-  let cur = "";
-  for (const s of sentences) {
-    if ((cur + s).length > max && cur) { chunks.push(cur.trim()); cur = ""; }
-    if (s.length > max) {
-      for (let i = 0; i < s.length; i += max) chunks.push(s.slice(i, i + max).trim());
-    } else {
-      cur += s;
-    }
-  }
-  if (cur.trim()) chunks.push(cur.trim());
-  return chunks.filter(Boolean);
-}
+// to the browser like voice mode does).
+let readAloudController = null;
 
 export function stopReadAloud() {
-  readAloudToken += 1;
-  if (currentAudio) {
-    const a = currentAudio;
-    a.pause();
-    a.onended?.();           // resolves the pending speakEdge promise
-  }
-  window.speechSynthesis?.cancel();
+  readAloudController?.abort();
+  readAloudController = null;
 }
 
 export async function readAloud(text, { onDone, onNotice } = {}) {
   stopReadAloud();
-  const token = ++readAloudToken;
+  const controller = new AbortController();
+  readAloudController = controller;
+  const { signal } = controller;
   try {
-    for (const chunk of splitForSpeech(text)) {
-      if (token !== readAloudToken) return;
+    const chunks = splitForSpeech(text);
+    const load = (i) => {
+      if (i >= chunks.length || !serverVoiceAvailable()) return null;
+      const clip = loadSpeech(chunks[i], signal);
+      clip.catch(() => {});      // handled when it's this piece's turn
+      return clip;
+    };
+    let next = load(0);
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (signal.aborted) return;
       const serverVoice = activeVoiceId !== "browser";
-      if (serverVoice && Date.now() >= serverTtsRetryAt) {
+      const clip = next || load(i);
+      next = load(i + 1);        // fetched while this one plays, so there's no gap
+      if (clip) {
         try {
-          await speakEdge(chunk);
+          await speakServer(chunk, clip, { signal });
           continue;
         } catch (e) {
-          if (token !== readAloudToken) return;
+          if (signal.aborted) return;
           serverTtsRetryAt = Date.now() + SERVER_TTS_RETRY_MS;
           if (!fallbackNotified) {
             fallbackNotified = true;
@@ -240,198 +254,425 @@ export async function readAloud(text, { onDone, onNotice } = {}) {
         }
       }
       try {
-        await speakBrowser(chunk, serverVoice ? browserVoiceFor(activeVoiceId) : null);
+        await speakBrowser(chunk, serverVoice ? browserVoiceFor(activeVoiceId) : null, { signal });
       } catch {
-        if (token !== readAloudToken) return;
+        if (signal.aborted) return;
       }
     }
   } finally {
-    if (token === readAloudToken) onDone?.();
+    if (readAloudController === controller) {
+      readAloudController = null;
+      if (!currentAudio) suspendAudio();
+      onDone?.();
+    }
   }
 }
 
+// ── Voice session ───────────────────────────────────────────────────────────
+// Pieces of the answer fetched ahead, so one can follow the other directly.
+const FETCH_AHEAD = 4;
+// Browser voices pause between requests; speaking waiting pieces together
+// avoids that. Kept short because an interrupted request is repeated.
+const BROWSER_REQUEST_MAX = 220;
+// Without any recognised words for this long, it wasn't someone talking to us.
+const HOLD_LIMIT_MS = 5000;
+// "Wait, stop." is usually followed by what the user really wants. After so few
+// words, give them a moment to continue before sending.
+const SHORT_UTTERANCE_WORDS = 3;
+const CONTINUE_WAIT_MS = 600;
+
+/**
+ * Runs the voice conversation. Two ways of taking turns:
+ *
+ * "vad"    The microphone stays open. Talking over the assistant pauses it at
+ *          once; when words are recognised the answer is dropped and the new
+ *          message sent, otherwise (cough, noise) it continues where it was.
+ * "turns"  Listen, answer, listen again. Used where the VAD can't run (phones,
+ *          old browsers) or fails to load.
+ *
+ * onPhaseChange(phase): off · starting · listening · hearing · transcribing ·
+ *                       thinking · speaking · standby
+ */
 export function createVoiceSession({
   onTranscript,
-  onListeningChange,
-  onSpeakingChange,
+  onPhaseChange,
+  onLevel,
   onError,
 }) {
-  let recognition = null;
-  let listening = false;
   let voiceMode = false;
-  let speechQueue = [];
-  let processingQueue = false;
-  let cancelled = false;
+  let engine = null;             // "vad" | "turns", null while starting
+  let phase = "off";
+  let refreshQueued = false;
+  let session = 0;               // changes whenever voice mode is entered or left
+
+  // Answer playback
+  let speechQueue = [];          // [{ text, clip }], clip: promise of the server voice's audio
+  let playback = null;           // AbortController of the speech being played
+  let held = false;              // paused because the user is talking
+  let heldWaiters = [];
+  let browserSpeech = null;      // AbortController of the browser-voice sentence
+  let replayChunk = false;
+  let holdTimer = null;
+
+  // Conversation turn
   let abortController = null;
   let awaitingAssistant = false;
+
+  // "vad" engine
+  let vad = null;
+  let transcriber = null;
+  let sensitivity = "normal";
+  let segment = null;            // speech currently being heard: { echoRisk, confirmed }
+  let transcribing = 0;
+  let carriedText = "";          // first part of a sentence that had a pause in it
+  let continueTimer = null;      // set while waiting to see if the user continues
+
+  // "turns" engine
+  let recognition = null;
+  let listening = false;
   let resumeTimer = null;
 
-  function clearResumeTimer() {
-    if (resumeTimer) {
-      clearTimeout(resumeTimer);
-      resumeTimer = null;
+  // ── Phase ────────────────────────────────────────────────────────────────
+
+  function currentPhase() {
+    if (!voiceMode) return "off";
+    if (!engine) return "starting";
+    const speaking = !!playback && !held;
+    if (engine === "vad") {
+      if (segment && !speaking) return "hearing";
+      if ((transcribing || continueTimer) && !speaking) return "transcribing";
+    } else if (listening) return "listening";
+    if (speaking) return "speaking";
+    if (awaitingAssistant) return "thinking";
+    return engine === "vad" ? "listening" : "standby";
+  }
+
+  // Batched, so a burst of changes within one task counts as one.
+  function refresh() {
+    if (refreshQueued) return;
+    refreshQueued = true;
+    queueMicrotask(() => {
+      refreshQueued = false;
+      const next = currentPhase();
+      if (engine === "vad" && !segment) {
+        vad.setOptions(vadOptions(sensitivity, next === "speaking"));
+        // Listen ahead while idle so the first word isn't missed; otherwise
+        // start when the VAD hears something.
+        if (next === "listening" || continueTimer) transcriber.listen();
+        else transcriber.cancel();
+      }
+      if (next === phase) return;
+      phase = next;
+      onPhaseChange?.(next);
+    });
+  }
+
+  // ── Playback ─────────────────────────────────────────────────────────────
+
+  function whenReleased() {
+    return held ? new Promise((resolve) => heldWaiters.push(resolve)) : Promise.resolve();
+  }
+
+  function hold() {
+    if (held) return;
+    held = true;
+    if (currentAudio) currentAudio.pause();
+    else if (browserSpeech) {
+      // Browser voices can't be paused reliably: stop, then repeat the sentence.
+      replayChunk = true;
+      browserSpeech.abort();
+    }
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      if (held && !transcriber?.text() && !carriedText) release();
+    }, HOLD_LIMIT_MS);
+    refresh();
+  }
+
+  function release() {
+    clearTimeout(holdTimer);
+    if (held) {
+      held = false;
+      currentAudio?.play();
+      heldWaiters.forEach((resolve) => resolve());
+      heldWaiters = [];
+    }
+    refresh();
+  }
+
+  async function playQueue() {
+    if (playback) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    playback = controller;
+    refresh();
+
+    while (speechQueue.length > 0) {
+      await whenReleased();
+      if (signal.aborted) return;
+      replayChunk = false;
+      const spoken = await playNext(signal);
+      if (signal.aborted) return;
+      if (!replayChunk) speechQueue.splice(0, spoken);
+    }
+
+    playback = null;
+    if (engine === "turns") scheduleResumeListening();
+    refresh();
+  }
+
+  function fetchAhead() {
+    if (!playback || !serverVoiceAvailable()) return;
+    for (const item of speechQueue.slice(0, FETCH_AHEAD)) {
+      if (item.clip) continue;
+      item.clip = loadSpeech(item.text, playback.signal);
+      item.clip.catch(() => {});   // handled when it's this piece's turn
     }
   }
 
-  function scheduleResumeListening() {
-    if (!voiceMode || cancelled) return;
-    clearResumeTimer();
-
-    const attempt = () => {
-      if (!voiceMode || cancelled) return;
-      const stillBusy =
-        awaitingAssistant ||
-        processingQueue ||
-        speechQueue.length > 0 ||
-        isSynthSpeaking();
-      if (stillBusy) {
-        resumeTimer = setTimeout(attempt, 100);
-        return;
-      }
-      resumeTimer = setTimeout(() => {
-        resumeTimer = null;
-        if (voiceMode && !cancelled && !listening && !awaitingAssistant) {
-          startListening();
+  // Speaks the front of the queue; returns how many pieces that was.
+  async function playNext(signal) {
+    const serverVoice = activeVoiceId !== "browser";
+    fetchAhead();
+    const { text: first, clip } = speechQueue[0];
+    if (clip && serverVoiceAvailable()) {
+      try {
+        await speakServer(first, clip, { signal, ready: whenReleased });
+        return 1;
+      } catch (e) {
+        if (signal.aborted) return 0;
+        console.warn("Server TTS failed — using the browser voice instead:", e);
+        serverTtsRetryAt = Date.now() + SERVER_TTS_RETRY_MS;
+        if (!fallbackNotified) {
+          fallbackNotified = true;
+          onError?.("The selected voice isn't available right now, so the browser voice is being used instead.");
         }
-      }, LISTEN_RESUME_DELAY_MS);
-    };
+        await whenReleased();
+        if (signal.aborted) return 0;
+      }
+    }
 
-    attempt();
+    let text = first;
+    let count = 1;
+    while (count < speechQueue.length && text.length + speechQueue[count].text.length < BROWSER_REQUEST_MAX) {
+      text += ` ${speechQueue[count].text}`;
+      count += 1;
+    }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal.addEventListener("abort", onAbort);
+    browserSpeech = controller;
+    try {
+      await speakBrowser(text, serverVoice ? browserVoiceFor(activeVoiceId) : null, { signal: controller.signal });
+    } catch (e) {
+      console.warn("TTS:", e);
+      onError?.(e.message || "Speech failed");
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      if (browserSpeech === controller) browserSpeech = null;
+    }
+    return count;
   }
 
-  function getRecognition() {
+  function enqueueSpeech(text) {
+    if (!text?.trim() || !voiceMode) return;
+    speechQueue.push({ text, clip: null });
+    playQueue();
+    fetchAhead();
+  }
+
+  // Stops the current answer: its speech and, through the signal given out by
+  // newAbortSignal, its generation.
+  function interrupt() {
+    stopWaitingToContinue();
+    carriedText = "";
+    speechQueue = [];
+    playback?.abort();
+    playback = null;
+    awaitingAssistant = false;
+    clearTimeout(resumeTimer);
+    release();
+    const controller = abortController;
+    abortController = null;
+    controller?.abort();
+  }
+
+  // The user pressed Interrupt: be quiet and listen.
+  function interruptAndListen() {
+    interrupt();
+    if (engine === "turns") scheduleResumeListening();
+  }
+
+  function newAbortSignal() {
+    interrupt();
+    awaitingAssistant = true;
+    abortController = new AbortController();
+    refresh();
+    return abortController.signal;
+  }
+
+  function notifyAssistantTurnComplete(signal) {
+    if (!abortController || abortController.signal !== signal) return;   // an interrupted turn
+    awaitingAssistant = false;
+    if (engine === "turns") scheduleResumeListening();
+    refresh();
+  }
+
+  function submit(text) {
+    interrupt();
+    awaitingAssistant = true;
+    refresh();
+    onTranscript?.(text);
+  }
+
+  // ── "vad" engine ─────────────────────────────────────────────────────────
+
+  function stopWaitingToContinue() {
+    clearTimeout(continueTimer);
+    continueTimer = null;
+  }
+
+  function handleSpeechStart() {
+    stopWaitingToContinue();
+    const audible = isAudible();
+    segment = {
+      echoRisk: audible || Date.now() - lastAudibleAt < ECHO_WINDOW_MS,
+      confirmed: false,
+    };
+    transcriber.listen();
+    if (!audible && (awaitingAssistant || playback)) hold();   // don't start talking over the user
+    refresh();
+  }
+
+  function handleSpeechConfirmed() {
+    if (!segment) return;
+    segment.confirmed = true;
+    // Echo cancellation covers audio played by the page. Browser voices are
+    // played by the system, so those also need words that aren't their own.
+    if (!window.speechSynthesis?.speaking || isInterruption(transcriber.text())) hold();
+  }
+
+  function handleInterim(text) {
+    if (segment?.confirmed && !held && isAudible() && isInterruption(text)) hold();
+  }
+
+  function handleFalseAlarm() {
+    segment = null;
+    transcriber.cancel();
+    settle("");
+  }
+
+  async function handleSpeechEnd(audio) {
+    const { echoRisk } = segment || {};
+    const mySession = session;
+    segment = null;
+    transcribing += 1;
+    refresh();
+    let text = "";
+    try {
+      text = await transcriber.finish(audio);
+    } catch (e) {
+      console.warn("STT:", e);
+      if (mySession === session) onError?.("Your speech couldn't be transcribed. Please try again.");
+    }
+    if (mySession !== session) return;
+    transcribing -= 1;
+    settle(echoRisk ? withoutEcho(text) : text);
+  }
+
+  // An utterance is over: send it, or carry on as if nothing happened.
+  function settle(text) {
+    carriedText = `${carriedText} ${text}`.trim();
+    if (segment || transcribing) {   // already talking again: one message, not two
+      refresh();
+      return;
+    }
+    if (!carriedText) release();
+    else if (wordsOf(carriedText).length > SHORT_UTTERANCE_WORDS) submit(carriedText);
+    else {
+      stopWaitingToContinue();
+      continueTimer = setTimeout(() => submit(carriedText), CONTINUE_WAIT_MS);
+      refresh();
+    }
+  }
+
+  async function startVadEngine(mySession) {
+    const guarded = (fn) => (...args) => { if (mySession === session) fn(...args); };
+    const created = await createVad({
+      options: vadOptions(sensitivity, false),
+      onStart: guarded(handleSpeechStart),
+      onConfirmed: guarded(handleSpeechConfirmed),
+      onFalseAlarm: guarded(handleFalseAlarm),
+      onEnd: guarded(handleSpeechEnd),
+      onLevel: guarded((level) => onLevel?.(level)),
+    });
+    if (mySession !== session) {     // voice mode was closed while loading
+      created.destroy();
+      return;
+    }
+    vad = created;
+    created.track.onended = guarded(() => {   // not fired when we close it ourselves
+      exitVoiceMode();
+      onError?.("The microphone was disconnected.");
+    });
+    transcriber = createWebSpeechTranscriber({
+      track: created.track,
+      onInterim: guarded(handleInterim),
+      onError: guarded((message) => onError?.(message)),
+    });
+    engine = "vad";
+    refresh();
+  }
+
+  // ── "turns" engine ───────────────────────────────────────────────────────
+
+  function scheduleResumeListening() {
+    clearTimeout(resumeTimer);
+    if (!voiceMode || engine !== "turns") return;
+    const busy = awaitingAssistant || playback || isSynthSpeaking();
+    resumeTimer = busy
+      ? setTimeout(scheduleResumeListening, 100)
+      : setTimeout(startListening, LISTEN_RESUME_DELAY_MS);
+  }
+
+  function startListening() {
+    if (!voiceMode || listening || awaitingAssistant) return;
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) return null;
     const r = new SR();
     r.continuous = false;
     r.interimResults = true;
     r.lang = "en-US";
     r.maxAlternatives = 1;
-    return r;
-  }
-
-  function interrupt() {
-    cancelled = true;
-    speechQueue = [];
-    processingQueue = false;
-    clearResumeTimer();
-    stopSpeaking();
-    if (abortController) {
-      abortController.abort();
-      abortController = null;
-    }
-    onSpeakingChange?.(false);
-  }
-
-  function newAbortSignal() {
-    interrupt();
-    cancelled = false;
-    abortController = new AbortController();
-    return abortController.signal;
-  }
-
-  async function processQueue() {
-    if (processingQueue) return;
-    processingQueue = true;
-    onSpeakingChange?.(true);
-
-    while (speechQueue.length > 0 && !cancelled) {
-      const text = speechQueue.shift();
-      const serverVoice = activeVoiceId !== "browser";
-      if (serverVoice && Date.now() >= serverTtsRetryAt) {
-        try {
-          await speakEdge(text);
-          continue;
-        } catch (e) {
-          if (cancelled) break;
-          console.warn("Server TTS failed — using the browser voice instead:", e);
-          serverTtsRetryAt = Date.now() + SERVER_TTS_RETRY_MS;
-          if (!fallbackNotified) {
-            fallbackNotified = true;
-            onError?.("The selected voice isn't available right now, so the browser voice is being used instead.");
-          }
-        }
-      }
-      try {
-        await speakBrowser(text, serverVoice ? browserVoiceFor(activeVoiceId) : null);
-      } catch (e) {
-        console.warn("TTS:", e);
-        onError?.(e.message || "Speech failed");
-      }
-    }
-
-    processingQueue = false;
-    if (!cancelled) onSpeakingChange?.(false);
-    scheduleResumeListening();
-  }
-
-  function enqueueSpeech(text) {
-    if (!text?.trim() || cancelled) return;
-    speechQueue.push(text);
-    processQueue();
-  }
-
-  function stopListening() {
-    if (recognition) {
-      try {
-        recognition.stop();
-      } catch (_) {
-        /* ignore */
-      }
-      recognition = null;
-    }
-    listening = false;
-    onListeningChange?.(false);
-  }
-
-  function startListening() {
-    if (!voiceMode || listening || awaitingAssistant) return;
-    const r = getRecognition();
-    if (!r) {
-      onError?.("Speech recognition not supported. Use Chrome or Edge.");
-      return;
-    }
-
     recognition = r;
     let finalText = "";
+    let fatal = false;
 
     r.onstart = () => {
       listening = true;
-      onListeningChange?.(true);
+      refresh();
     };
 
     r.onresult = (e) => {
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        const t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) finalText += t;
-      }
-    };
-
-    r.onend = () => {
-      listening = false;
-      onListeningChange?.(false);
-      recognition = null;
-      const text = finalText.trim();
-      if (text && voiceMode && !cancelled) {
-        awaitingAssistant = true;
-        clearResumeTimer();
-        onTranscript?.(text);
-      } else if (voiceMode && !cancelled && !text) {
-        scheduleResumeListening();
+        if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
       }
     };
 
     r.onerror = (e) => {
-      listening = false;
-      onListeningChange?.(false);
-      recognition = null;
-      if (e.error === "aborted" || e.error === "no-speech") {
-        if (voiceMode && !cancelled && !awaitingAssistant) {
-          scheduleResumeListening();
-        }
-        return;
-      }
+      if (e.error === "aborted" || e.error === "no-speech") return;   // "end" follows
+      fatal = true;
       onError?.(e.error || "Microphone error");
+    };
+
+    r.onend = () => {
+      if (recognition !== r) return;   // stopped by stopListening
+      recognition = null;
+      listening = false;
+      refresh();
+      const text = finalText.trim();
+      if (!voiceMode) return;
+      if (text) submit(text);
+      else if (!fatal) scheduleResumeListening();
     };
 
     try {
@@ -441,71 +682,76 @@ export function createVoiceSession({
     }
   }
 
-  function enterVoiceMode() {
+  function stopListening() {
+    const r = recognition;
+    recognition = null;
+    listening = false;
+    try { r?.stop(); } catch { /* already ended */ }
+  }
+
+  // ── Voice mode ───────────────────────────────────────────────────────────
+
+  async function enterVoiceMode() {
+    if (voiceMode) return;
     voiceMode = true;
-    cancelled = false;
-    awaitingAssistant = false;
-    speechQueue = [];
-    processingQueue = false;
-    clearResumeTimer();
-    stopSpeaking();
-    abortController = null;
+    session += 1;
+    const mySession = session;
+    refresh();
+
+    if (isVadSupported()) {
+      try {
+        await startVadEngine(mySession);
+        return;
+      } catch (e) {
+        if (mySession !== session) return;
+        if (e.name === "NotAllowedError" || e.name === "NotFoundError") {
+          exitVoiceMode();
+          onError?.(e.name === "NotFoundError"
+            ? "No microphone was found."
+            : "Microphone access is blocked. Allow it in the browser's site settings to use voice mode.");
+          return;
+        }
+        console.warn("VAD unavailable — using turn-based voice mode:", e);
+        onError?.("Voice interruption couldn't be loaded, so replies will play to the end before listening again.");
+      }
+    }
+    engine = "turns";
     startListening();
+    refresh();
   }
 
   function exitVoiceMode() {
     voiceMode = false;
-    awaitingAssistant = false;
-    clearResumeTimer();
-    stopListening();
+    session += 1;
     interrupt();
+    stopListening();
+    transcriber?.cancel();
+    transcriber = null;
+    vad?.destroy();
+    vad = null;
+    engine = null;
+    segment = null;
+    transcribing = 0;
+    carriedText = "";
+    suspendAudio();
+    onLevel?.(0);
+    refresh();
   }
 
-  function toggleVoiceMode() {
-    if (voiceMode) exitVoiceMode();
-    else enterVoiceMode();
-    return voiceMode;
-  }
-
-  function isVoiceMode() {
-    return voiceMode;
-  }
-
-  function isListening() {
-    return listening;
-  }
-
-  function isSpeaking() {
-    return processingQueue || speechQueue.length > 0 || isSynthSpeaking();
-  }
-
-  function notifyAssistantTurnComplete() {
-    awaitingAssistant = false;
-    scheduleResumeListening();
-  }
-
-  function speakStatus(message) {
-    if (activeVoiceId !== "browser") {
-      speakEdge(message).catch(() => {});
-    } else {
-      speakBrowser(message).catch(() => {});
-    }
+  function setSensitivity(value) {
+    sensitivity = value;
+    refresh();
   }
 
   return {
     enterVoiceMode,
     exitVoiceMode,
-    toggleVoiceMode,
-    isVoiceMode,
-    isListening,
-    isSpeaking,
-    startListening,
-    stopListening,
+    isVoiceMode: () => voiceMode,
     interrupt,
+    interruptAndListen,
     newAbortSignal,
     enqueueSpeech,
-    speakStatus,
     notifyAssistantTurnComplete,
-    scheduleResumeListening,
+    setSensitivity,
   };
 }

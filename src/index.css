@@ -1015,6 +1015,11 @@ a { color: var(--syn-cyan); }
 .voice-pulse.listen { background: var(--syn-danger); }
 .voice-pulse.speak { background: #C4B5FD; }
 .voice-status-text { flex: 1; min-width: 140px; }
+.voice-level { width: 56px; height: 4px; border-radius: 2px; background: var(--syn-border); overflow: hidden; flex-shrink: 0; }
+.voice-level::after {
+  content: ""; display: block; height: 100%; background: var(--syn-cyan);
+  transform: scaleX(var(--level, 0)); transform-origin: left; transition: transform 80ms linear;
+}
 .voice-select {
   background: var(--syn-surface); border: 1px solid var(--syn-border);
   color: var(--syn-text); font-size: 12px; border-radius: 8px; padding: 4px 8px;
