@@ -117,3 +117,104 @@ export function createWebSpeechTranscriber({ track, onInterim, onError }) {
 
   return { listen, text, finish, cancel };
 }
+
+/**
+ * Continuous recognition for server-driven voice mode. Every result is
+ * reported as it changes; the server decides which turn it belongs to.
+ *
+ *   onResult(utterance, text, final)   utterance: a number unique to the result
+ *   start()      begin (restarts by itself when the browser ends a session)
+ *   flush()      → Promise: final results for everything heard so far
+ *   stop()
+ */
+const FLUSH_QUIET_MS = 800;       // no results for this long: nothing is pending
+const FLUSH_TIMEOUT_MS = 1000;
+const FATAL_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture", "language-not-supported"]);
+const MAX_RESTART_DELAY_MS = 5000;
+
+export function createStreamingTranscriber({ track, lang = "en-US", onResult, onError }) {
+  let running = false;
+  let recognition = null;
+  let run = 0;
+  let failures = 0;
+  let restartTimer = null;
+  let lastResultAt = 0;
+  let pendingInterim = false;
+  let flushWaiters = [];
+
+  function fail(message) {
+    running = false;
+    clearTimeout(restartTimer);
+    onError?.(message);
+  }
+
+  function begin() {
+    if (!running || recognition) return;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { fail("Speech recognition isn't available in this browser."); return; }
+    const r = new SR();
+    r.continuous = true;
+    r.interimResults = true;
+    r.lang = lang;
+    r.maxAlternatives = 1;
+    const id = (run += 1);
+    recognition = r;
+
+    r.onresult = (e) => {
+      failures = 0;
+      lastResultAt = Date.now();
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const result = e.results[i];
+        onResult?.(id * 1000 + i, result[0].transcript.trim(), result.isFinal);
+      }
+      pendingInterim = !e.results[e.results.length - 1].isFinal;
+    };
+    r.onerror = (e) => {
+      if (e.error === "no-speech" || e.error === "aborted") return;   // "end" follows
+      if (FATAL_ERRORS.has(e.error)) { fail(ERROR_MESSAGES[e.error]); return; }
+      failures += 1;                     // network and others: retried with backoff
+      if (e.error === "network" && failures >= MAX_NETWORK_ERRORS * 3) fail(ERROR_MESSAGES.network);
+    };
+    r.onend = () => {
+      if (recognition === r) recognition = null;
+      pendingInterim = false;
+      flushWaiters.forEach((resolve) => resolve());
+      flushWaiters = [];
+      if (!running) return;
+      const delay = Math.min(MAX_RESTART_DELAY_MS, RESTART_DELAY_MS * 2 ** failures);
+      restartTimer = setTimeout(begin, failures ? delay : 0);
+    };
+
+    try {
+      r.start(track);                    // the shared, echo-cancelled microphone
+    } catch {
+      try { r.start(); } catch (e) { recognition = null; fail(e.message || "Speech recognition couldn't start."); }
+    }
+  }
+
+  return {
+    start() { running = true; begin(); },
+    /**
+     * Resolves once every word heard so far has been reported as final. The
+     * recognizer may still be working on the last words even when everything
+     * it has reported is final, so recent speech means stopping it (it
+     * reports what it heard, then starts again).
+     */
+    flush() {
+      const r = recognition;
+      if (!r || (!pendingInterim && Date.now() - lastResultAt > FLUSH_QUIET_MS)) return Promise.resolve();
+      return new Promise((resolve) => {
+        flushWaiters.push(resolve);
+        setTimeout(resolve, FLUSH_TIMEOUT_MS);
+        try { r.stop(); } catch { resolve(); }
+      });
+    },
+    stop() {
+      running = false;
+      clearTimeout(restartTimer);
+      const r = recognition;
+      recognition = null;
+      try { r?.abort(); } catch { /* already ended */ }
+    },
+  };
+}

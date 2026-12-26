@@ -190,7 +190,8 @@ VOICE_ADDENDUM = """## Voice mode (user is speaking aloud)
 - Do not over-explain. Skip background the user did not ask for.
 - No markdown, bullet lists, or code blocks unless explicitly requested.
 - Plain spoken English (or match the user's language). Sound natural when read aloud.
-- You still have full tool access — use tools when needed, then give a **short** spoken summary."""
+- You still have full tool access — use tools when needed, then give a **short** spoken summary.
+- An earlier reply of yours that ends with "[interrupted]" was cut off: the user heard only that part."""
 
 
 def _reference_datetime_context() -> str:
@@ -286,7 +287,11 @@ def _unpack_stream_event(event) -> Tuple[str, object]:
 
 
 def iter_chat_stream(
-    message: str, thread_id: str, voice: bool = False, stop_event: Optional[threading.Event] = None
+    message: str,
+    thread_id: str,
+    voice: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    voice_hint: Optional[str] = None,
 ) -> Iterator[Tuple[str, object]]:
     """
     Sync generator of SSE-oriented events: ('token', str), ('status', str), ('done', None), ('error', str).
@@ -294,10 +299,12 @@ def iter_chat_stream(
     voice=True adds concise spoken-response instructions (same graph, tools, and thread state).
     stop_event: set it to stop this turn early (user pressed Stop / disconnected);
     whatever text was generated so far is kept as the assistant's reply.
+    voice_hint: optional style hint from the voice layer (tone of voice), added
+    to the system prompt in voice mode only.
     """
     stop_event = stop_event or threading.Event()
     config = {
-        "configurable": {"thread_id": thread_id, "voice_mode": voice},
+        "configurable": {"thread_id": thread_id, "voice_mode": voice, "voice_hint": voice_hint},
         # Top-level (not "configurable") — a safety ceiling on total graph
         # steps for the whole turn, independent of the adaptive loop's own
         # iteration/tool-cycle budgets. Never surfaced to the client.
@@ -583,6 +590,9 @@ def chat_node(state: ChatState, config: RunnableConfig):
     system_parts = [SYSTEM_PROMPT, _reference_datetime_context()]
     if voice_mode:
         system_parts.append(VOICE_ADDENDUM)
+        voice_hint = (config or {}).get("configurable", {}).get("voice_hint")
+        if voice_hint:
+            system_parts.append(voice_hint)
     if summary:
         system_parts.append(f"Long-Term Memory (Summary of past events):\n{summary}")
     if adaptive_feedback:
@@ -653,6 +663,9 @@ def force_finalize_node(state: ChatState, config: RunnableConfig):
     system_parts = [SYSTEM_PROMPT, _reference_datetime_context()]
     if voice_mode:
         system_parts.append(VOICE_ADDENDUM)
+        voice_hint = (config or {}).get("configurable", {}).get("voice_hint")
+        if voice_hint:
+            system_parts.append(voice_hint)
     if summary:
         system_parts.append(f"Long-Term Memory (Summary of past events):\n{summary}")
     system_parts.append(f"Adaptive feedback:\n{format_force_finalize_instruction()}")
@@ -836,6 +849,51 @@ graph.add_conditional_edges("force_finalize", should_summarize)
 graph.add_edge("summarize_conversation", END)
 
 chatbot = graph.compile(checkpointer=checkpointer)
+
+
+INTERRUPTED_MARK = " [interrupted]"
+
+
+def replace_last_reply(thread_id: str, user_text: str, heard_text: str) -> bool:
+    """Voice interruption: keep only the part of the last answer the user
+    actually heard, marked as interrupted (or drop it if nothing was heard).
+    Only touches the final answer of the turn that started with `user_text`;
+    tool calls and their results stay as they were. Returns True if changed."""
+    config = {"configurable": {"thread_id": thread_id}}
+    with get_thread_lock(thread_id):
+        messages = chatbot.get_state(config).values.get("messages", [])
+        last_user = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1)
+        if last_user < 0 or messages[last_user].content != user_text:
+            return False
+        answer = messages[-1] if len(messages) > last_user + 1 else None
+        if not isinstance(answer, AIMessage) or answer.tool_calls or not answer.id:
+            return False
+        heard = (heard_text or "").strip()
+        if heard:
+            update = AIMessage(
+                id=answer.id,
+                content=heard + INTERRUPTED_MARK,
+                additional_kwargs={**answer.additional_kwargs, "interrupted": True},
+            )
+        else:
+            update = RemoveMessage(id=answer.id)
+        chatbot.update_state(config, {"messages": [update]}, as_node="summarize_conversation")
+        return True
+
+
+def forget_last_turn(thread_id: str, user_text: str) -> bool:
+    """Voice: the user kept talking before hearing any of the answer, so the
+    question is asked again together with what they added. Removes the last
+    user message (if it is `user_text`) and everything after it."""
+    config = {"configurable": {"thread_id": thread_id}}
+    with get_thread_lock(thread_id):
+        messages = chatbot.get_state(config).values.get("messages", [])
+        last_user = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1)
+        if last_user < 0 or messages[last_user].content != user_text:
+            return False
+        removals = [RemoveMessage(id=m.id) for m in messages[last_user:] if m.id]
+        chatbot.update_state(config, {"messages": removals}, as_node="summarize_conversation")
+        return True
 
 # HELPER FUNCTIONS
 

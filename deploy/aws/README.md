@@ -12,6 +12,8 @@ Cost: a t3.small is about $15 a month. The public IPv4 address (Elastic IP) adds
 1. **EC2 → Launch instance**
    - AMI: **Ubuntu Server 24.04 LTS**
    - Type: **t3.small** (2 GB RAM) at least. A t3.micro (1 GB) runs out of memory loading PyTorch.
+     The voice models add about 360 MB. If memory runs short, add `VOICE_ENABLE_SENSEVOICE=false`
+     to `backend/.env`. This saves about 300 MB; tone then comes only from voice analysis and words.
    - Key pair: create one (e.g. `synapse`, .pem) and keep the file safe.
    - Storage: **30 GB** gp3.
    - Security group inbound rules: SSH 22 from **My IP**; HTTP 80 and HTTPS 443 from **Anywhere**.
@@ -64,14 +66,17 @@ FRONTEND_ORIGIN=https://<your-vercel-domain>
 COOKIE_SECURE=true
 ```
 
-(`DATA_DIR=/data` and `KEEPALIVE_ENABLED=false` are already forced by docker-compose.yml.)
+`FRONTEND_ORIGIN` must be the exact Vercel address. The voice WebSocket only accepts that origin,
+because the browser connects to this server directly: Vercel can't forward WebSockets.
+
+(`DATA_DIR=/data`, `KEEPALIVE_ENABLED=false` and `VOICE_PUBLIC_WS_URL` are already set by docker-compose.yml.)
 
 ## 4. Start
 
 ```bash
 cd ~/SynapseAI/deploy/aws
 echo "SITE_ADDRESS=<ip-with-dashes>.sslip.io" > .env
-docker compose up -d --build        # first build takes ~5-10 min
+docker compose up -d --build        # first build takes ~5-10 min, plus ~250 MB of voice models
 docker compose logs -f backend      # wait for "Application startup complete"
 ```
 
@@ -94,3 +99,6 @@ cd deploy/aws && docker compose up -d --build
 ```
 
 Back up the databases: `docker compose cp backend:/data ./data-backup`
+
+Check that the voice models loaded: `curl https://<ip-with-dashes>.sslip.io/voice/config` shows
+`server_voice` and the status of each model. Memory: `docker stats --no-stream`.

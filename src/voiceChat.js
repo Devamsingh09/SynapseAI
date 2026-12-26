@@ -1,5 +1,9 @@
 /**
- * Voice layer for Synapse AI — same chat pipeline as text (POST /chat/stream).
+ * Voice layer for Synapse AI.
+ * Preferred: server-driven voice mode (voiceServer.js, /voice/ws) — the server
+ *      decides when a turn ends (Smart Turn), handles interruptions and tone,
+ *      and streams the spoken reply.
+ * Fallback: browser-only — same chat pipeline as text (POST /chat/stream).
  * VAD: Silero, in the browser (vad.js) — decides when you start and stop
  *      talking, including while the assistant is speaking
  * STT: transcriber.js — Web Speech API for now
@@ -11,6 +15,7 @@ import { fetchSpeech, playSpeech, suspendAudio } from "./speechAudio";
 import { splitForSpeech, stripMarkdownForSpeech } from "./speechText";
 import { createVad, isVadSupported, vadOptions } from "./vad";
 import { createWebSpeechTranscriber } from "./transcriber";
+import { startServerVoice, VoiceUnavailable } from "./voiceServer";
 
 const LISTEN_RESUME_DELAY_MS = 1200;
 
@@ -175,7 +180,7 @@ function isAudible() {
   return !!window.speechSynthesis?.speaking || (!!currentAudio && !currentAudio.paused);
 }
 
-function speakBrowser(text, voiceOverride = null, { signal } = {}) {
+function speakBrowser(text, voiceOverride = null, { signal, onBoundary } = {}) {
   return new Promise((resolve, reject) => {
     if (!window.speechSynthesis) {
       reject(new Error("Speech synthesis not supported in this browser."));
@@ -201,6 +206,7 @@ function speakBrowser(text, voiceOverride = null, { signal } = {}) {
     const onAbort = () => { window.speechSynthesis.cancel(); finish(); };
     signal?.addEventListener("abort", onAbort);
     u.onend = () => finish();
+    u.onboundary = (e) => onBoundary?.(e.charIndex + (e.charLength || 0));
     // Stopping speech on purpose is reported as an error too; it isn't one.
     u.onerror = (e) => finish(
       e.error === "canceled" || e.error === "interrupted" ? null : new Error("Speech playback failed")
@@ -282,8 +288,10 @@ const SHORT_UTTERANCE_WORDS = 3;
 const CONTINUE_WAIT_MS = 600;
 
 /**
- * Runs the voice conversation. Two ways of taking turns:
+ * Runs the voice conversation. Three ways of taking turns:
  *
+ * "server" The server decides (voiceServer.js); onServerEvent receives the
+ *          turns and replies to show. Used whenever the server offers it.
  * "vad"    The microphone stays open. Talking over the assistant pauses it at
  *          once; when words are recognised the answer is dropped and the new
  *          message sent, otherwise (cough, noise) it continues where it was.
@@ -298,9 +306,13 @@ export function createVoiceSession({
   onPhaseChange,
   onLevel,
   onError,
+  getThreadId,
+  onServerEvent,
 }) {
   let voiceMode = false;
-  let engine = null;             // "vad" | "turns", null while starting
+  let engine = null;             // "server" | "vad" | "turns", null while starting
+  let server = null;             // "server" engine
+  let serverPhase = "starting";
   let phase = "off";
   let refreshQueued = false;
   let session = 0;               // changes whenever voice mode is entered or left
@@ -336,6 +348,7 @@ export function createVoiceSession({
 
   function currentPhase() {
     if (!voiceMode) return "off";
+    if (engine === "server") return serverPhase;
     if (!engine) return "starting";
     const speaking = !!playback && !held;
     if (engine === "vad") {
@@ -484,6 +497,7 @@ export function createVoiceSession({
   // Stops the current answer: its speech and, through the signal given out by
   // newAbortSignal, its generation.
   function interrupt() {
+    if (engine === "server") { server?.interrupt(); return; }
     stopWaitingToContinue();
     carriedText = "";
     speechQueue = [];
@@ -596,6 +610,35 @@ export function createVoiceSession({
     }
   }
 
+  // ── "server" engine ──────────────────────────────────────────────────────
+
+  async function startServerEngine(mySession) {
+    const guarded = (fn) => (...args) => { if (mySession === session) fn(...args); };
+    const created = await startServerVoice({
+      threadId: getThreadId?.(),
+      voice: activeVoiceId,
+      sensitivity,
+      speakBrowser: (text, options) =>
+        speakBrowser(text, activeVoiceId !== "browser" ? browserVoiceFor(activeVoiceId) : null, options),
+      onPhase: guarded((value) => { serverPhase = value; refresh(); }),
+      onLevel: guarded((value) => onLevel?.(value)),
+      onError: guarded((message) => onError?.(message)),
+      onEvent: guarded((type, data) => onServerEvent?.(type, data)),
+      onClosed: guarded((message) => {
+        server = null;
+        exitVoiceMode();
+        if (message) onError?.(message);
+      }),
+    });
+    if (mySession !== session) {     // voice mode was closed while connecting
+      created.close();
+      return;
+    }
+    server = created;
+    engine = "server";
+    refresh();
+  }
+
   async function startVadEngine(mySession) {
     const guarded = (fn) => (...args) => { if (mySession === session) fn(...args); };
     const created = await createVad({
@@ -700,6 +743,21 @@ export function createVoiceSession({
 
     if (isVadSupported()) {
       try {
+        await startServerEngine(mySession);
+        return;
+      } catch (e) {
+        if (mySession !== session) return;
+        if (e.name === "NotAllowedError" || e.name === "NotFoundError") {
+          exitVoiceMode();
+          onError?.(e.name === "NotFoundError"
+            ? "No microphone was found."
+            : "Microphone access is blocked. Allow it in the browser's site settings to use voice mode.");
+          return;
+        }
+        if (!(e instanceof VoiceUnavailable)) console.warn("Server voice failed:", e);
+        else console.info("Server voice unavailable — using browser-only voice mode:", e.message);
+      }
+      try {
         await startVadEngine(mySession);
         return;
       } catch (e) {
@@ -723,6 +781,11 @@ export function createVoiceSession({
   function exitVoiceMode() {
     voiceMode = false;
     session += 1;
+    const serverEngine = server;
+    server = null;
+    serverPhase = "starting";
+    if (engine === "server") engine = null;
+    serverEngine?.close();
     interrupt();
     stopListening();
     transcriber?.cancel();
@@ -740,6 +803,7 @@ export function createVoiceSession({
 
   function setSensitivity(value) {
     sensitivity = value;
+    server?.setSensitivity(value);
     refresh();
   }
 
@@ -747,6 +811,11 @@ export function createVoiceSession({
     enterVoiceMode,
     exitVoiceMode,
     isVoiceMode: () => voiceMode,
+    // "server" engine: the server answers, so typed messages go there too.
+    isServerDriven: () => engine === "server" && !!server,
+    sendText: (text) => server?.sendText(text),
+    setThread: (threadId) => server?.setThread(threadId),
+    setVoice: (voiceId) => server?.setVoice(voiceId),
     interrupt,
     interruptAndListen,
     newAbortSignal,

@@ -11,7 +11,7 @@ An AI assistant that picks the right tool for a question, checks whether it has 
 - **Live streaming.** Replies appear as they are generated, and you can stop one midway and keep the partial answer.
 - **Filtered web search.** Results are cleaned, split into passages, scored for relevance and de-duplicated, so the model only reads the useful parts.
 - **Conversation memory.** Chats are saved per user, and older messages are folded into a running summary.
-- **Voice mode.** Speak your question and hear the answer read aloud.
+- **Voice mode.** Talk to the assistant and interrupt it as you would a person. The server works out when you have finished speaking. It tells a real interruption apart from "hmm" or a cough. It adjusts its answers to the tone of your voice. See [backend/voice/README.md](backend/voice/README.md).
 - **File uploads.** Ask about a PDF, a Word document or an image.
 - **Accounts.** Email and password login, with email verification by code or link, and password reset.
 
@@ -42,6 +42,7 @@ The agent always finishes. Each turn allows at most 2 evidence checks and 4 tool
 | Search | Tavily for the web; FAISS and MiniLM embeddings for the PDF |
 | Storage | SQLite |
 | Login | bcrypt passwords and a JWT in an HttpOnly cookie |
+| Voice | Silero VAD in the browser; Smart Turn and SenseVoiceSmall on the server (ONNX Runtime, CPU); WebSocket; edge-tts |
 | Android | Java WebView app, built by GitHub Actions |
 
 ## Run it locally
@@ -107,7 +108,12 @@ cd backend
 python -m pytest -q
 ```
 
-The suite has 112 tests. They cover the agent loop and its limits, stopping a reply, web search filtering, login codes, chat titles, feedback and email sending.
+The suite has 197 tests. They cover:
+
+- the agent loop and its limits, and stopping a reply;
+- web search filtering;
+- login codes, chat titles, feedback and email sending;
+- the voice layer: turn endings, interruptions, tone and the WebSocket checks.
 
 ## Project structure
 
@@ -121,7 +127,8 @@ SynapseAI/
 │   ├── adaptive_loop.py     Evidence check and its limits
 │   ├── tools.py             The agent's tools
 │   ├── web_search_service.py   Web search filtering
-│   └── auth.py              Accounts and login
+│   ├── auth.py              Accounts and login
+│   └── voice/               Voice layer: turn-taking, interruptions, tone
 ├── android/             Android app
 ├── deploy/aws/          Docker and Caddy setup for EC2
 ├── docs/                Design notes and the architecture image
@@ -140,6 +147,13 @@ SynapseAI/
 - PDF search covers one built-in document, a chapter on data science ethics. Text from files you upload is added to the chat instead of the search index.
 - The backend runs as a single server process. Running several would need a shared database such as Postgres, and Redis for locks and stop signals.
 - After a page reload, long chats show only recent messages, because older ones are kept as a summary.
+- Voice mode takes about 2 to 2.5 seconds from the end of your question to the first spoken word, mostly for the language model and edge-tts. Speech recognition uses the browser's Web Speech API, which in Chrome sends audio to Google. Phones and the Android app use a simpler turn-by-turn voice mode.
+
+## Credits
+
+- [SenseVoiceSmall](https://github.com/FunAudioLLM/SenseVoice) by FunAudioLLM / Alibaba Tongyi Lab, used under the [FunASR Model Open Source License Agreement](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE).
+- [Smart Turn v3](https://github.com/pipecat-ai/smart-turn) by Pipecat, BSD-2-Clause.
+- [Silero VAD](https://github.com/snakers4/silero-vad), MIT, through [@ricky0123/vad-web](https://github.com/ricky0123/vad).
 
 ## Author
 

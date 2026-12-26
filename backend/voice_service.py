@@ -4,7 +4,7 @@ Free, no API key — suitable for local dev and HF Spaces.
 """
 import io
 import re
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import edge_tts
 
@@ -42,23 +42,38 @@ def strip_for_speech(text: str) -> str:
     return t[:MAX_TTS_CHARS]
 
 
+def _voice_id(voice: Optional[str]) -> str:
+    voice_id = voice or DEFAULT_VOICE
+    return voice_id if voice_id in {v["id"] for v in VOICE_OPTIONS} else DEFAULT_VOICE
+
+
 async def synthesize_speech(text: str, voice: Optional[str] = None) -> bytes:
     """Return MP3 bytes for the given text."""
+    data, _words = await synthesize_with_words(text, voice)
+    return data
+
+
+async def synthesize_with_words(
+    text: str, voice: Optional[str] = None, rate: str = "+12%"
+) -> Tuple[bytes, List[Tuple[str, int, int]]]:
+    """MP3 bytes plus when each word is spoken: [(word, start_ms, end_ms)]."""
     clean = strip_for_speech(text)
     if not clean:
         raise ValueError("No speakable text")
+    if not re.fullmatch(r"[+-]\d{1,2}%", rate or ""):
+        rate = "+12%"
 
-    voice_id = voice or DEFAULT_VOICE
-    valid_ids = {v["id"] for v in VOICE_OPTIONS}
-    if voice_id not in valid_ids:
-        voice_id = DEFAULT_VOICE
-
-    communicate = edge_tts.Communicate(clean, voice_id, rate="+12%")
+    communicate = edge_tts.Communicate(clean, _voice_id(voice), rate=rate, boundary="WordBoundary")
     buffer = io.BytesIO()
+    words = []
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
             buffer.write(chunk["data"])
+        elif chunk["type"] == "WordBoundary":
+            # offset and duration are in 100-nanosecond units
+            start = chunk["offset"] // 10_000
+            words.append((chunk["text"], int(start), int(start + chunk["duration"] // 10_000)))
     data = buffer.getvalue()
     if not data:
         raise RuntimeError("TTS produced empty audio")
-    return data
+    return data, words

@@ -4,6 +4,8 @@ RUN useradd -m -u 1000 user
 # Writable mount point for DATA_DIR (auth.db / chatbot.db). A Docker named
 # volume mounted here inherits this ownership; HF persistent storage also uses /data.
 RUN mkdir -p /data && chown 1000:1000 /data
+# Voice models (Smart Turn, SenseVoice) are downloaded into /app/models below.
+RUN mkdir -p /app/models && chown 1000:1000 /app /app/models
 USER user
 ENV PATH="/home/user/.local/bin:$PATH"
 
@@ -15,6 +17,11 @@ RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/wh
 
 COPY --chown=user ./requirements.txt requirements.txt
 RUN pip install --no-cache-dir --upgrade -r requirements.txt
+
+# Voice models (~250 MB), checked against pinned SHA-256 values. Only the
+# download script is copied first, so code changes don't download again.
+COPY --chown=user ./voice/download_models.py voice/download_models.py
+RUN python voice/download_models.py /app/models
 
 COPY --chown=user . /app
 

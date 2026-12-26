@@ -13,3 +13,6 @@ venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Voice models are downloaded and checked inside the image (see Dockerfile).
+models/

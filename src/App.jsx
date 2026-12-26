@@ -886,7 +886,7 @@ function MessageActions({ content, activity, reading, canAskAgain, onReadAloud, 
 // this, every earlier message re-parsed its markdown and re-highlighted its
 // code each time. Callbacks passed in are stable (see ChatApp).
 const Message = React.memo(function Message({
-  index, role, content, streaming, attachmentName, restored, activity,
+  index, role, content, streaming, attachmentName, restored, activity, interrupted,
   isLast, reading, busy, canAskAgain, onReadAloud, onAskAgain,
 }) {
   if (role === "user") {
@@ -914,6 +914,7 @@ const Message = React.memo(function Message({
                 </ReactMarkdown>
                 {streaming && <span className="cursor" aria-hidden="true" />}
               </div>
+              {interrupted && <div className="msg-note">Interrupted — this is the part you heard.</div>}
               {!streaming && <Sources content={content} />}
               {!streaming && (
                 <MessageActions
@@ -1077,6 +1078,8 @@ function Composer({
 // ═══════════════════════════════════════════════════════
 function ChatApp() {
   const [threadId,    setThreadId]    = useState(uuid);
+  const threadIdRef = useRef(threadId);
+  threadIdRef.current = threadId;
   const [messages,    setMessages]    = useState([]);
   const [threads,     setThreads]     = useState([]);
   const [titles,      setTitles]      = useState({});
@@ -1112,6 +1115,7 @@ function ChatApp() {
 
   const isMobile = useMediaQuery("(max-width: 767px)");
   const voiceRef = useRef(null);
+  const serverEventRef = useRef(null);   // server voice mode: turns and replies (see handleServerEvent)
   const inputElRef = useRef(null);
   const navBtnRef = useRef(null);
   const sidebarOpenRef = useRef(false);
@@ -1272,8 +1276,12 @@ function ChatApp() {
 
   useEffect(() => {
     setActiveVoice(selectedVoice);
+    voiceRef.current?.setVoice(selectedVoice);
     writePref("synapse_voice", selectedVoice);
   }, [selectedVoice]);
+
+  // Server voice mode follows the conversation on screen.
+  useEffect(() => { voiceRef.current?.setThread(threadId); }, [threadId]);
 
   useEffect(() => {
     voiceRef.current = createVoiceSession({
@@ -1283,6 +1291,8 @@ function ChatApp() {
         Promise.resolve(stopAnswerRef.current()).then(() => setPendingVoice({ text }));
       },
       onPhaseChange: setVoicePhase,
+      getThreadId: () => threadIdRef.current,
+      onServerEvent: (type, data) => serverEventRef.current?.(type, data),
       // Set directly: about 30 updates a second shouldn't re-render the chat.
       onLevel: (level) => voiceLevelRef.current?.style.setProperty("--level", level.toFixed(2)),
       onError: (msg) => setVoiceError(msg),
@@ -1390,6 +1400,15 @@ function ChatApp() {
 
   const send = useCallback(async (text, options = {}) => {
     const { fromVoice = false } = options;
+    // Server voice mode: the voice server answers typed messages too, out loud.
+    if (!fromVoice && !attachment && voiceRef.current?.isServerDriven()) {
+      if (!text.trim()) return;
+      stopReading();
+      setVoiceError(null);
+      setInput("");
+      voiceRef.current.sendText(text.trim());
+      return;
+    }
     const currentAttachment = fromVoice ? null : attachment; // voice mode stays text-only
     if ((!text.trim() && !currentAttachment) || streaming) return;
 
@@ -1553,6 +1572,96 @@ function ChatApp() {
   }, [streaming, messages, threadId, threads, attachment, say, stopReading]);
 
   sendRef.current = send;
+
+  // Server voice mode: the voice server runs each turn through the same agent
+  // and thread, and sends what to show. Read through refs: registered once.
+  const serverReplyRef = useRef(null);   // { id, tid, act, frame }
+  serverEventRef.current = (type, data) => {
+    const appendTo = (tid, msg) => {
+      if (tid === threadIdRef.current) {
+        setMessages(p => {
+          const updated = [...p, msg];
+          setThreadMessages(prev => ({ ...prev, [tid]: updated }));
+          return updated;
+        });
+      } else {
+        setThreadMessages(prev => ({ ...prev, [tid]: [...(prev[tid] || []), msg] }));
+      }
+    };
+    const publish = (act) => setActivity({ ...act, steps: act.steps.map(s => ({ ...s })) });
+    const closeStep = (act, now) => { const last = act.steps[act.steps.length - 1]; if (last && !last.end) last.end = now; };
+    const reply = serverReplyRef.current;
+
+    if (type === "turn") {
+      const tid = data.thread_id || threadIdRef.current;
+      const text = data.text || "";
+      setThreads(p => (p.includes(tid) ? p : [...p, tid]));
+      if (tid === threadIdRef.current && !messagesRef.current.some(m => m.role === "user")) {
+        api.getSummary(text, tid)
+          .then(t => setTitles(p => ({ ...p, [tid]: t })))
+          .catch(() => { /* title stays "New conversation"; history retries it */ });
+      }
+      followRef.current = true;
+      setVoiceError(null);
+      if (data.replaces_text) {
+        // The user hadn't finished: this completes the question shown last.
+        const merge = (list) => {
+          const i = list.map(m => m.role === "user" && m.content === data.replaces_text).lastIndexOf(true);
+          return i < 0 ? [...list, { role: "user", content: text }]
+            : [...list.slice(0, i), { ...list[i], content: text }, ...list.slice(i + 1)];
+        };
+        if (tid === threadIdRef.current) {
+          setMessages(p => { const updated = merge(p); setThreadMessages(prev => ({ ...prev, [tid]: updated })); return updated; });
+        } else {
+          setThreadMessages(prev => ({ ...prev, [tid]: merge(prev[tid] || []) }));
+        }
+        return;
+      }
+      appendTo(tid, { role: "user", content: text });
+    } else if (type === "reply.start") {
+      const act = { startedAt: Date.now(), steps: [], writing: false };
+      serverReplyRef.current = { id: data.reply_id, tid: data.thread_id || threadIdRef.current, act, frame: null };
+      streamRef.current = "";
+      setStreamMsg("");
+      setStreaming(true);
+      publish(act);
+    } else if (type === "reply.delta" && reply?.id === data.reply_id) {
+      if (!reply.act.writing) { reply.act.writing = true; closeStep(reply.act, Date.now()); publish(reply.act); }
+      streamRef.current += data.text;
+      if (reply.frame === null) {
+        reply.frame = requestAnimationFrame(() => { reply.frame = null; setStreamMsg(streamRef.current); });
+      }
+    } else if (type === "reply.status" && reply?.id === data.reply_id) {
+      const act = reply.act;
+      const last = act.steps[act.steps.length - 1];
+      if (!STEP_LABELS[data.status] || (last && last.key === data.status && !last.end)) return;
+      const now = Date.now();
+      closeStep(act, now);
+      act.steps.push({ key: data.status, start: now, end: null });
+      act.writing = false;
+      publish(act);
+    } else if (type === "reply.end" && reply?.id === data.reply_id) {
+      serverReplyRef.current = null;
+      if (reply.frame !== null) cancelAnimationFrame(reply.frame);
+      const now = Date.now();
+      closeStep(reply.act, now);
+      const done = {
+        total: (now - reply.act.startedAt) / 1000,
+        steps: reply.act.steps.map(s => ({ key: s.key, secs: ((s.end || now) - s.start) / 1000 })),
+      };
+      const text = (data.interrupted ? (data.heard_text ?? data.text) : data.text) || "";
+      if (text.trim()) {
+        appendTo(reply.tid, { role: "assistant", content: text, activity: done, interrupted: !!data.interrupted });
+      } else if (data.error) {
+        appendTo(reply.tid, { role: "assistant", content: `${ERROR_PREFIX}${data.error}` });
+      }
+      setStreaming(false);
+      setStreamMsg("");
+      setActivity(null);
+      streamRef.current = "";
+      say(data.interrupted ? "Reply interrupted." : "Response complete.");
+    }
+  };
 
   // Stop generating: the UI stops at once (abort), and the backend is told
   // explicitly too — proxies (Vercel/HF) don't always pass a disconnect on, and
@@ -1789,6 +1898,7 @@ function ChatApp() {
                     attachmentName={m.attachmentName}
                     restored={m.restored}
                     activity={m.activity}
+                    interrupted={m.interrupted}
                     isLast={i === lastAiIdx}
                     reading={readingIdx === i}
                     busy={streaming}

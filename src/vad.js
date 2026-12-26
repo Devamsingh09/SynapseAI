@@ -81,8 +81,10 @@ function rms(frame) {
  * onFalseAlarm  it was too short (click, cough)
  * onEnd(audio)  the utterance ended; Float32Array, 16 kHz mono
  * onLevel(0–1)  microphone level, about 30 times a second
+ * onFrame(f)    every analysed frame (512 samples, 16 kHz mono), before the
+ *               start or end it triggers is reported
  */
-export async function createVad({ options, onStart, onConfirmed, onFalseAlarm, onEnd, onLevel }) {
+export async function createVad({ options, onStart, onConfirmed, onFalseAlarm, onEnd, onLevel, onFrame }) {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
@@ -100,7 +102,10 @@ export async function createVad({ options, onStart, onConfirmed, onFalseAlarm, o
       onSpeechRealStart: onConfirmed,
       onVADMisfire: onFalseAlarm,
       onSpeechEnd: onEnd,
-      onFrameProcessed: (_probabilities, frame) => onLevel?.(Math.min(1, rms(frame) * 8)),
+      onFrameProcessed: (_probabilities, frame) => {
+        onFrame?.(frame);
+        onLevel?.(Math.min(1, rms(frame) * 8));
+      },
     });
     return {
       track: stream.getAudioTracks()[0],

@@ -2,6 +2,7 @@
 	encode gzip
 	reverse_proxy backend:7860 {
 		# Send streamed chat (SSE) tokens immediately instead of buffering.
+		# WebSockets (/voice/ws) are proxied without any extra setting.
 		flush_interval -1
 	}
 }

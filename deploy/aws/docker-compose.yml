@@ -10,6 +10,9 @@ services:
       # Forced here so the server never falls back to local-dev values.
       DATA_DIR: /data
       KEEPALIVE_ENABLED: "false"
+      # Vercel rewrites can't carry WebSockets, so the browser opens the voice
+      # socket on this host directly (the server checks its Origin header).
+      VOICE_PUBLIC_WS_URL: wss://${SITE_ADDRESS:?Set SITE_ADDRESS in deploy/aws/.env}/voice/ws
     volumes:
       - synapse-data:/data
     restart: unless-stopped

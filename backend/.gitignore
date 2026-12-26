@@ -9,3 +9,5 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+# Voice models (python -m voice.download_models)
+models/

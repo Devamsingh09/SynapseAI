@@ -26,3 +26,9 @@ pytest
 bcrypt
 pyjwt
 resend
+# Voice layer (backend/voice): ONNX models, Kaldi features for SenseVoice,
+# and WebSocket support for uvicorn.
+onnxruntime>=1.18
+kaldi-native-fbank>=1.20
+numpy
+websockets>=12

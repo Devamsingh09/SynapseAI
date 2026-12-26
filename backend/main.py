@@ -25,8 +25,10 @@ from chatbot_backend import (
     iter_chat_stream,
     get_thread_lock,
     GROQ_API_KEY,
+    INTERRUPTED_MARK,
 )
 from voice_service import VOICE_OPTIONS, DEFAULT_VOICE, synthesize_speech
+from voice import ws as voice_ws
 from file_service import process_upload
 from concurrency import (
     CHAT_STREAM_TIMEOUT_SEC,
@@ -51,13 +53,16 @@ async def lifespan(app: FastAPI):
     elif not GROQ_API_KEY.startswith("gsk_"):
         print("WARNING: GROQ_API_KEY format looks wrong — copy a fresh key from console.groq.com")
     keepalive_task = keepalive.start()
+    voice_ws.start(executor)  # loads the voice models in the background
     yield
     if keepalive_task:
         keepalive_task.cancel()
+    voice_ws.stop()
     shutdown_pool()
 
 
 app = FastAPI(title="Synapse AI API", version="1.1.0", lifespan=lifespan)
+app.include_router(voice_ws.router)
 
 # Auth uses an httpOnly session cookie, which browsers refuse to send/accept
 # cross-origin when the server allows "*" with credentials — so this must be
@@ -189,7 +194,12 @@ def _load_thread_history(thread_id: str) -> dict:
         if isinstance(msg, HumanMessage):
             messages.append({"role": "user", "content": msg.content})
         elif isinstance(msg, AIMessage) and msg.content:
-            messages.append({"role": "assistant", "content": msg.content})
+            content = msg.content
+            if msg.additional_kwargs.get("interrupted") and content.endswith(INTERRUPTED_MARK):
+                # Voice reply cut short: shown as what the user heard, marked.
+                messages.append({"role": "assistant", "content": content[: -len(INTERRUPTED_MARK)], "interrupted": True})
+                continue
+            messages.append({"role": "assistant", "content": content})
 
     # Stored title first. Only threads that never got one (e.g. created
     # before titles were persisted) are titled here — once — and saved.
@@ -481,11 +491,14 @@ async def delete_thread(thread_id: str, current_user: auth.User = Depends(auth.g
 
 @app.get("/voice/config")
 async def voice_config():
-    """Voice capabilities — STT/TTS run in the browser (Web Speech API)."""
+    """Voice capabilities. Speech recognition runs in the browser; turn
+    detection, interruptions, tone and speech (edge-tts) run on this server
+    over /voice/ws."""
     return {
         "stt": "browser",
-        "tts": "browser",
-        "note": "Speech synthesis uses the browser voice engine (Chrome/Edge). No server TTS.",
+        "tts": "edge-tts",
+        "server_voice": True,
+        "models": voice_ws.runtime.status if voice_ws.runtime else {},
     }
 
 

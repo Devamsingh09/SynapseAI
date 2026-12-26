@@ -69,18 +69,40 @@ export function planPauses(samples, sampleRate, endPauseSec) {
   return { keep, endSilence: Math.max(0, Math.round((endPauseSec - SILENCE_MARGIN_SEC) * sampleRate)) };
 }
 
+// Returns the shortened clip and which parts of the original it kept.
 function tidy(ctx, buffer, endPauseSec) {
   const samples = buffer.getChannelData(0);
   const { keep, endSilence } = planPauses(samples, buffer.sampleRate, endPauseSec);
   const length = keep.reduce((sum, [from, to]) => sum + (to - from), endSilence);
-  if (!length) return buffer;
+  if (!length) return { buffer, keep: [[0, buffer.length]] };
   const out = ctx.createBuffer(1, length, buffer.sampleRate);
   let position = 0;
   for (const [from, to] of keep) {
     out.copyToChannel(samples.subarray(from, to), 0, position);
     position += to - from;
   }
-  return out;
+  return { buffer: out, keep };
+}
+
+/**
+ * Where a moment of the shortened clip was in the original audio, in ms.
+ * Word timings from the server refer to the original.
+ */
+export function originalMs(keep, sampleRate, seconds) {
+  let position = Math.round(seconds * sampleRate);
+  for (const [from, to] of keep) {
+    if (position < to - from) return ((from + position) / sampleRate) * 1000;
+    position -= to - from;
+  }
+  const last = keep[keep.length - 1];
+  return last ? (last[1] / sampleRate) * 1000 : 0;
+}
+
+/** Decodes audio sent by the server, tidied like fetchSpeech: { buffer, keep }. */
+export async function decodeSpeech(data, text) {
+  const ctx = audioContext();
+  const endPause = /[,;:]$/.test(text) ? CLAUSE_PAUSE_SEC : SENTENCE_PAUSE_SEC;
+  return tidy(ctx, await ctx.decodeAudioData(data), endPause);
 }
 
 /** Fetches `text` as audio that is ready to play. Tries twice. */
@@ -99,9 +121,7 @@ export async function fetchSpeech(text, voice, signal) {
     if (signal?.aborted) throw e;
     return request();
   });
-  const ctx = audioContext();
-  const endPause = /[,;:]$/.test(text) ? CLAUSE_PAUSE_SEC : SENTENCE_PAUSE_SEC;
-  return tidy(ctx, await ctx.decodeAudioData(data), endPause);
+  return (await decodeSpeech(data, text)).buffer;
 }
 
 /** Plays a clip. `done` resolves when it finishes or is stopped. */
@@ -111,6 +131,7 @@ export function playSpeech(buffer) {
   let gain = null;
   let offset = 0;
   let startedAt = 0;
+  let furthest = 0;             // seconds actually heard, ignoring the rewind after a pause
   let finished = false;         // ended or stopped for good: play() can't revive it
   let finish;
   const done = new Promise((resolve) => {
@@ -123,13 +144,14 @@ export function playSpeech(buffer) {
     gain = ctx.createGain();
     source.buffer = buffer;
     source.connect(gain).connect(ctx.destination);
-    source.onended = finish;
+    source.onended = () => { furthest = buffer.duration; finish(); };
     startedAt = ctx.currentTime - offset;
     source.start(0, offset);
   }
 
   function pause() {
     if (!source) return;
+    furthest = Math.max(furthest, ctx.currentTime - startedAt);
     offset = Math.max(0, ctx.currentTime - startedAt - RESUME_REWIND_SEC);
     source.onended = null;
     gain.gain.setTargetAtTime(0, ctx.currentTime, FADE_SEC / 4);   // avoids a click
@@ -143,6 +165,11 @@ export function playSpeech(buffer) {
     pause,
     stop() { pause(); finish(); },
     get paused() { return !source; },
+    /** Seconds of the clip heard so far. */
+    get played() {
+      const now = source ? ctx.currentTime - startedAt : 0;
+      return Math.min(buffer.duration, Math.max(furthest, now));
+    },
     done,
   };
 }
