@@ -309,6 +309,11 @@ def iter_chat_stream(
         # steps for the whole turn, independent of the adaptive loop's own
         # iteration/tool-cycle budgets. Never surfaced to the client.
         "recursion_limit": ADAPTIVE_LOOP_RECURSION_LIMIT,
+        # LangSmith only (when LANGCHAIN_TRACING_V2=true): name the turn, tag
+        # voice vs text, and group a chat's turns by thread_id.
+        "run_name": "voice_turn" if voice else "chat_turn",
+        "tags": ["voice" if voice else "text"],
+        "metadata": {"thread_id": thread_id, "mode": "voice" if voice else "text"},
     }
     lock = get_thread_lock(thread_id)
     with lock:
