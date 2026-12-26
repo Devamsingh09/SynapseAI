@@ -84,10 +84,40 @@ function rms(frame) {
  * onFrame(f)    every analysed frame (512 samples, 16 kHz mono), before the
  *               start or end it triggers is reported
  */
+// Errors that can be momentary: a headset switching mode, or the device being
+// reopened right after it was closed. Retried before giving up.
+const RETRY_MIC_ERRORS = new Set(["NotFoundError", "NotReadableError", "AbortError"]);
+const MIC_RETRY_DELAYS_MS = [400, 1000];
+
+async function openMicrophone() {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (e) {
+      if (!RETRY_MIC_ERRORS.has(e.name) || attempt >= MIC_RETRY_DELAYS_MS.length) throw e;
+      await new Promise((resolve) => setTimeout(resolve, MIC_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
+/** User-facing message for a microphone error, or null if it isn't one. */
+export async function microphoneErrorMessage(e) {
+  if (e?.name === "NotAllowedError") {
+    return "Microphone access is blocked. Allow it in the browser's site settings to use voice mode.";
+  }
+  if (e?.name !== "NotFoundError" && e?.name !== "NotReadableError") return null;
+  let hasInput = false;
+  try {
+    hasInput = (await navigator.mediaDevices.enumerateDevices()).some((d) => d.kind === "audioinput");
+  } catch { /* unknown */ }
+  if (e.name === "NotFoundError" && !hasInput) return "No microphone was found.";
+  return "The microphone couldn't be opened. Another app may be using it, or a headset may still be connecting. Try again in a moment.";
+}
+
 export async function createVad({ options, onStart, onConfirmed, onFalseAlarm, onEnd, onLevel, onFrame }) {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
+  const stream = await openMicrophone();
   const closeMic = () => stream.getTracks().forEach((t) => t.stop());
 
   try {

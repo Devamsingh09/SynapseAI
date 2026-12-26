@@ -13,7 +13,7 @@
 
 import { fetchSpeech, playSpeech, suspendAudio } from "./speechAudio";
 import { splitForSpeech, stripMarkdownForSpeech } from "./speechText";
-import { createVad, isVadSupported, vadOptions } from "./vad";
+import { createVad, isVadSupported, microphoneErrorMessage, vadOptions } from "./vad";
 import { createWebSpeechTranscriber } from "./transcriber";
 import { startServerVoice, VoiceUnavailable } from "./voiceServer";
 
@@ -747,11 +747,11 @@ export function createVoiceSession({
         return;
       } catch (e) {
         if (mySession !== session) return;
-        if (e.name === "NotAllowedError" || e.name === "NotFoundError") {
+        const micMessage = await microphoneErrorMessage(e);
+        if (mySession !== session) return;
+        if (micMessage) {
           exitVoiceMode();
-          onError?.(e.name === "NotFoundError"
-            ? "No microphone was found."
-            : "Microphone access is blocked. Allow it in the browser's site settings to use voice mode.");
+          onError?.(micMessage);
           return;
         }
         if (!(e instanceof VoiceUnavailable)) console.warn("Server voice failed:", e);
@@ -762,11 +762,11 @@ export function createVoiceSession({
         return;
       } catch (e) {
         if (mySession !== session) return;
-        if (e.name === "NotAllowedError" || e.name === "NotFoundError") {
+        const micMessage = await microphoneErrorMessage(e);
+        if (mySession !== session) return;
+        if (micMessage) {
           exitVoiceMode();
-          onError?.(e.name === "NotFoundError"
-            ? "No microphone was found."
-            : "Microphone access is blocked. Allow it in the browser's site settings to use voice mode.");
+          onError?.(micMessage);
           return;
         }
         console.warn("VAD unavailable — using turn-based voice mode:", e);

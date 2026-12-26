@@ -97,7 +97,7 @@ The browser first gets a single-use token from `POST /voice/token` (valid for 60
 
 | Direction | Events |
 |---|---|
-| Browser → server | `vad` (start, confirmed, end, misfire), `stt` (partial and final text), `stt.flushed`, `playback` (started, finished, heard), `interrupt`, `text_turn`, `configure`, `ping` |
+| Browser → server | `vad` (start, confirmed, end, misfire), `stt` (partial and final text), `stt.flushed`, `playback` (started, finished, heard), `interrupt`, `text_turn`, `configure`, `ping`, `client_log` (browser error names only, at most 20 per session) |
 | Server → browser | `ready`, `state`, `turn`, `turn.dropped`, `stt.finalize`, `reply.start`, `reply.delta`, `reply.status`, `reply.speak`, `reply.text_done`, `reply.audio_done`, `reply.end`, `overlap.resume`, `cancel`, `error`, `pong` |
 
 ## Security and limits
@@ -198,6 +198,7 @@ There are 85 voice tests. They use a fake clock and fake models, so they run in 
 ## Known limits
 
 - **Speech recognition** is the browser's Web Speech API. In Chrome, it sends the audio to Google. Browsers without it, such as Firefox, don't offer voice mode.
+- **Chrome's recognizer is restarted after each turn** so that it reports its last words. A word said in that fraction of a second can be lost. If the recognizer can't get the microphone (`audio-capture`), it is retried up to 5 times, switching between the shared microphone track and Chrome's own. Server-side speech recognition would remove both problems.
 - **Phones and the Android app** don't use this layer yet. They keep the turn-based voice mode.
 - **SenseVoice** understands English, Chinese, Cantonese, Japanese and Korean, but not Hindi. For Hindi, tone comes mostly from voice analysis and words, with lower confidence.
 - **edge-tts** is a free Microsoft online service, not a self-hosted model, and adds about 1 s.

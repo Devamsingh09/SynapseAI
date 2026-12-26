@@ -33,6 +33,10 @@ log = logging.getLogger("voice")
 
 IDLE, LISTENING, THINKING, SPEAKING, OVERLAP = "idle", "listening", "thinking", "speaking", "overlap"
 
+# client_log: the fields kept, and at most this many lines per session.
+CLIENT_LOG_FIELDS = ("event", "error", "mode", "attempt", "browser")
+CLIENT_LOG_LIMIT = 20
+
 # Tasks that must finish even after their session has closed (saving what was heard).
 _background: set = set()
 
@@ -152,6 +156,7 @@ class VoiceSession:
         self.reply_lock = asyncio.Lock()
         self.tts_slots = asyncio.Semaphore(config.tts_parallel)
         self.stats = {"turns": 0, "interruptions": 0, "resumes": 0, "cancelled": 0, "dropped": 0}
+        self.client_logs = 0
 
     # ── plumbing ──────────────────────────────────────────────────────────
 
@@ -247,6 +252,16 @@ class VoiceSession:
             self._refresh()
         elif kind == "configure":
             await self._configure(msg)
+        elif kind == "client_log":
+            self._client_log(msg)
+
+    def _client_log(self, msg: dict) -> None:
+        """Browser-side errors (names only), so failures on real devices are visible."""
+        if self.client_logs >= CLIENT_LOG_LIMIT:
+            return
+        self.client_logs += 1
+        details = {k: str(msg[k])[:160] for k in CLIENT_LOG_FIELDS if k in msg}
+        log.info("[voice] session %s client %s", self.session_id, json.dumps(details))
 
     async def _configure(self, msg: dict) -> None:
         if msg.get("voice"):

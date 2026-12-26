@@ -21,7 +21,7 @@ const STALE_TEXT_MS = 1500;
 const ERROR_MESSAGES = {
   "not-allowed": "Microphone access is blocked. Allow it in the browser's site settings to use voice mode.",
   "service-not-allowed": "Speech recognition is turned off in this browser.",
-  "audio-capture": "No microphone was found.",
+  "audio-capture": "Speech recognition couldn't use the microphone. Close other apps that are using it, then try again.",
   "language-not-supported": "Speech recognition isn't available for this language.",
   network: "Speech recognition couldn't reach its service. Check your connection and try again.",
 };
@@ -129,14 +129,22 @@ export function createWebSpeechTranscriber({ track, onInterim, onError }) {
  */
 const FLUSH_QUIET_MS = 800;       // no results for this long: nothing is pending
 const FLUSH_TIMEOUT_MS = 1000;
-const FATAL_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture", "language-not-supported"]);
+const FATAL_ERRORS = new Set(["not-allowed", "service-not-allowed", "language-not-supported"]);
 const MAX_RESTART_DELAY_MS = 5000;
+// "audio-capture" means the recognizer couldn't open the microphone. It
+// happens for a moment when the microphone is being opened by the VAD too, or
+// a headset switches mode, so it is retried, alternating between the shared
+// track and the browser's own microphone, before voice mode gives up.
+const MAX_CAPTURE_ERRORS = 5;
+const CAPTURE_RETRY_MS = 300;    // × the number of capture errors so far
 
-export function createStreamingTranscriber({ track, lang = "en-US", onResult, onError }) {
+export function createStreamingTranscriber({ track, lang = "en-US", onResult, onError, onDiag }) {
   let running = false;
   let recognition = null;
   let run = 0;
   let failures = 0;
+  let captureErrors = 0;
+  let useTrack = !!track;        // pass the VAD's track to start(); switched after a capture error
   let restartTimer = null;
   let lastResultAt = 0;
   let pendingInterim = false;
@@ -160,8 +168,14 @@ export function createStreamingTranscriber({ track, lang = "en-US", onResult, on
     const id = (run += 1);
     recognition = r;
 
+    const mode = useTrack ? "track" : "default";
+    r.onaudiostart = () => {
+      if (captureErrors) onDiag?.({ event: "stt_recovered", mode, attempt: captureErrors });
+      captureErrors = 0;
+    };
     r.onresult = (e) => {
       failures = 0;
+      captureErrors = 0;
       lastResultAt = Date.now();
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const result = e.results[i];
@@ -171,7 +185,15 @@ export function createStreamingTranscriber({ track, lang = "en-US", onResult, on
     };
     r.onerror = (e) => {
       if (e.error === "no-speech" || e.error === "aborted") return;   // "end" follows
+      onDiag?.({ event: "stt_error", error: e.error, mode, attempt: captureErrors + 1 });
       if (FATAL_ERRORS.has(e.error)) { fail(ERROR_MESSAGES[e.error]); return; }
+      if (e.error === "audio-capture") {
+        if (track?.readyState === "ended") { fail("The microphone was disconnected."); return; }
+        captureErrors += 1;
+        if (captureErrors >= MAX_CAPTURE_ERRORS) { fail(ERROR_MESSAGES["audio-capture"]); return; }
+        if (track) useTrack = !useTrack;
+        return;                          // retried soon, see onend
+      }
       failures += 1;                     // network and others: retried with backoff
       if (e.error === "network" && failures >= MAX_NETWORK_ERRORS * 3) fail(ERROR_MESSAGES.network);
     };
@@ -181,12 +203,15 @@ export function createStreamingTranscriber({ track, lang = "en-US", onResult, on
       flushWaiters.forEach((resolve) => resolve());
       flushWaiters = [];
       if (!running) return;
-      const delay = Math.min(MAX_RESTART_DELAY_MS, RESTART_DELAY_MS * 2 ** failures);
-      restartTimer = setTimeout(begin, failures ? delay : 0);
+      const delay = captureErrors
+        ? CAPTURE_RETRY_MS * captureErrors
+        : failures ? Math.min(MAX_RESTART_DELAY_MS, RESTART_DELAY_MS * 2 ** failures) : 0;
+      restartTimer = setTimeout(begin, delay);
     };
 
     try {
-      r.start(track);                    // the shared, echo-cancelled microphone
+      if (useTrack) r.start(track);      // the shared, echo-cancelled microphone
+      else r.start();
     } catch {
       try { r.start(); } catch (e) { recognition = null; fail(e.message || "Speech recognition couldn't start."); }
     }

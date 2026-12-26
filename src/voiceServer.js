@@ -130,6 +130,12 @@ export async function startServerVoice({
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
   }
 
+  // Error names only (no audio, no text), so failures on real devices show
+  // up in the server log.
+  function report(details) {
+    send({ type: "client_log", ...details, browser: navigator.userAgent.slice(0, 160) });
+  }
+
   // ── phase ────────────────────────────────────────────────────────────────
 
   function refresh() {
@@ -471,6 +477,7 @@ export async function startServerVoice({
       onFrame: (frame) => !closed && onFrame(frame),
     });
   } catch (e) {
+    report({ event: "mic_error", error: e?.name || "Error" });
     closed = true;
     clearInterval(pingTimer);
     try { ws?.close(1000); } catch { /* closed */ }
@@ -482,6 +489,7 @@ export async function startServerVoice({
     track: vad.track,
     onResult: (utterance, text, final) => send({ type: "stt", utterance, text, final }),
     onError: (message) => finish(message),
+    onDiag: report,
   });
   transcriber.start();
   micReady = true;

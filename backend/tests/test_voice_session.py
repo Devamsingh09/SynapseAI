@@ -686,3 +686,36 @@ async def test_disconnect_cancels_the_reply_and_saves_what_was_heard():
     assert h.llm.heard[0][2] == "Python is"
     assert len(h.events) == sent                        # nothing sent after closing
     assert h.session.state == "idle"
+
+
+async def test_client_errors_are_logged_with_known_fields_only(caplog):
+    h = Harness()
+    await h.start()
+    with caplog.at_level("INFO", logger="voice"):
+        await h.event(type="client_log", event="stt_error", error="audio-capture", mode="track",
+                      attempt=1, text="secret words", browser="x" * 500)
+        for _ in range(30):
+            await h.event(type="client_log", event="stt_error", error="network")
+    lines = [r.getMessage() for r in caplog.records if " client " in r.getMessage()]
+    assert len(lines) == 20                                     # capped per session
+    first = json.loads(lines[0].split(" client ", 1)[1])
+    assert first == {"event": "stt_error", "error": "audio-capture", "mode": "track",
+                     "attempt": "1", "browser": "x" * 160}      # no text, long values cut
+    assert h.session.state == "listening"
+
+
+async def test_short_backchannel_that_ends_before_the_decision_still_resumes():
+    h = Harness()
+    await h.start()
+    reply_id = await h.ask("what is python", LONG)
+    await h.say("hmm", speech_ms=200)                  # over before the 700 ms decision
+    await h.clock.advance(400)
+    assert not h.of("overlap.resume")                  # no early end-of-turn while undecided
+    await h.clock.advance(100)                         # 700 ms after the speech started
+    assert [e["reply_id"] for e in h.of("overlap.resume")] == [reply_id]
+    assert not h.of("cancel") and h.states()[-1] == "speaking"
+    await h.clock.advance(1100)
+    assert h.of("turn.dropped")[-1]["reason"] == "backchannel"
+    assert len(h.of("overlap.resume")) == 1 and len(h.llm.calls) == 1
+    await h.play_out(reply_id)
+    assert h.of("reply.end")[-1]["interrupted"] is False
