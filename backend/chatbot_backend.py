@@ -286,6 +286,27 @@ def _unpack_stream_event(event) -> Tuple[str, object]:
     return "custom", event
 
 
+# Nodes whose output, when it is an AIMessage without tool calls, is the final
+# answer of the turn (see should_summarize: nothing but the summary follows).
+_ANSWER_NODES = ("chat_node", "force_finalize")
+
+
+def _is_final_answer(update) -> bool:
+    """True for a stream "updates" event in which the turn's answer was completed."""
+    if not isinstance(update, dict):
+        return False
+    for node, output in update.items():
+        if node not in _ANSWER_NODES or not isinstance(output, dict):
+            continue
+        messages = output.get("messages") or []
+        if not isinstance(messages, list):
+            messages = [messages]
+        last = messages[-1] if messages else None
+        if isinstance(last, AIMessage) and not last.tool_calls:
+            return True
+    return False
+
+
 def iter_chat_stream(
     message: str,
     thread_id: str,
@@ -301,6 +322,11 @@ def iter_chat_stream(
     whatever text was generated so far is kept as the assistant's reply.
     voice_hint: optional style hint from the voice layer (tone of voice), added
     to the system prompt in voice mode only.
+
+    ('done', None) comes as soon as the answer is complete. If the history then
+    needs summarising, that runs after 'done' with nothing more yielded, and the
+    thread lock is held until it finishes, so the next turn sees the summary.
+    Callers must keep iterating to the end (both in main.py and voice/ do).
     """
     stop_event = stop_event or threading.Event()
     config = {
@@ -316,6 +342,7 @@ def iter_chat_stream(
         "metadata": {"thread_id": thread_id, "mode": "voice" if voice else "text"},
     }
     lock = get_thread_lock(thread_id)
+    answered = False
     with lock:
         with _active_stop_guard:
             _active_stop_events[thread_id] = stop_event
@@ -336,9 +363,17 @@ def iter_chat_stream(
             for event in chatbot.stream(
                 graph_input,
                 config=config,
-                stream_mode=["custom", "messages"],
+                stream_mode=["custom", "messages", "updates"],
             ):
                 mode, payload = _unpack_stream_event(event)
+                if answered:
+                    continue            # only the history summary is left; it runs unseen
+
+                if mode == "updates":
+                    if _is_final_answer(payload):
+                        answered = True
+                        yield ("done", None)
+                    continue
 
                 if mode == "custom":
                     if isinstance(payload, dict):
@@ -364,8 +399,13 @@ def iter_chat_stream(
                     if node == "tools":
                         yield ("status", "using_tools")
 
-            yield ("done", None)
+            if not answered:
+                yield ("done", None)
         except Exception as exc:
+            if answered:                # the summary failed; the answer was already delivered
+                print(f"[chat_stream] summary failed after the answer: thread={thread_id}: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
+                return
             # flush=True: this generator runs inside a ThreadPoolExecutor
             # worker (see main.py's _graph_worker) whose stdout is fully
             # buffered when piped/redirected — without it, error diagnostics
