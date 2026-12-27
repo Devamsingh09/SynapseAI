@@ -583,7 +583,30 @@ a { color: var(--syn-cyan); }
   display: flex; flex-direction: column; align-items: center; text-align: center;
   animation: rise 240ms ease-out both;
 }
-.hero-mark .brand-mark { box-shadow: 0 0 0 8px rgba(99, 102, 241, 0.10), 0 12px 48px rgba(99, 102, 241, 0.45); }
+/* Welcome orb: a slowly breathing sphere inside a turning ring. */
+.hero-orb { position: relative; width: 120px; height: 120px; display: flex; align-items: center; justify-content: center; }
+.hero-orb-ring {
+  position: absolute; inset: 0; border-radius: 50%;
+  background: conic-gradient(from 0deg, rgba(99, 102, 241, 0), var(--syn-primary) 30%, var(--syn-cyan) 55%, rgba(103, 212, 238, 0) 70%);
+  -webkit-mask: radial-gradient(circle, transparent 61%, #000 62%, #000 64%, transparent 65%);
+  mask: radial-gradient(circle, transparent 61%, #000 62%, #000 64%, transparent 65%);
+  animation: orb-turn 7s linear infinite;
+}
+.hero-orb-core {
+  width: 76px; height: 76px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #C7D2FE 0%, #818CF8 22%, var(--syn-primary) 45%, var(--syn-blue) 75%, var(--syn-header) 100%);
+  box-shadow: 0 0 40px rgba(99, 102, 241, 0.45);
+  animation: orb-breathe 3.6s ease-in-out infinite alternate;
+}
+@keyframes orb-turn { to { transform: rotate(360deg); } }
+@keyframes orb-breathe {
+  from { transform: scale(1); box-shadow: 0 0 40px rgba(99, 102, 241, 0.45); }
+  to   { transform: scale(1.07); box-shadow: 0 0 72px rgba(103, 212, 238, 0.5); }
+}
+@media (max-width: 767px) {
+  .hero-orb { width: 96px; height: 96px; }
+  .hero-orb-core { width: 60px; height: 60px; }
+}
 .hero-inner .eyebrow { margin-top: 24px; }
 .hero-title {
   margin-top: 10px;
@@ -691,6 +714,58 @@ a { color: var(--syn-cyan); }
      browser's own scroll anchoring nudged scrollTop on re-renders, which
      read as the user scrolling and switched auto-follow off. */
   overflow-anchor: none;
+}
+
+/* Conversation stage: the animated background sits behind the messages and
+   the composer only, never the header or sidebar. isolation keeps the
+   canvas's negative z-index inside this box, under the in-flow content. */
+.chat-stage {
+  flex: 1; min-height: 0;
+  display: flex; flex-direction: column;
+  position: relative; isolation: isolate;
+}
+.chat-bg {
+  position: absolute; inset: 0; z-index: -1;
+  width: 100%; height: 100%; display: block;
+  overflow: hidden; pointer-events: none;
+}
+
+/* Background 7 · Aurora: soft glows drifting over a faint dot grid. */
+.aurora-bg { opacity: 0.85; transition: opacity 0.6s ease; }
+.aurora-bg.is-busy { opacity: 1; }
+.aurora-blob { position: absolute; border-radius: 50%; }
+.aurora-blob.a1 { left: -160px; top: -240px; width: 640px; height: 640px; background: radial-gradient(circle, rgba(99, 102, 241, 0.5), rgba(99, 102, 241, 0) 68%); animation: aurora-1 14s ease-in-out infinite alternate; }
+.aurora-blob.a2 { right: -180px; top: 60px; width: 580px; height: 580px; background: radial-gradient(circle, rgba(39, 139, 219, 0.42), rgba(39, 139, 219, 0) 68%); animation: aurora-2 17s ease-in-out infinite alternate; }
+.aurora-blob.a3 { left: 32%; bottom: -300px; width: 560px; height: 560px; background: radial-gradient(circle, rgba(103, 212, 238, 0.3), rgba(103, 212, 238, 0) 68%); animation: aurora-3 21s ease-in-out infinite alternate; }
+.aurora-dots { position: absolute; inset: 0; background-image: radial-gradient(rgba(232, 237, 247, 0.07) 1px, rgba(232, 237, 247, 0) 1.6px); background-size: 24px 24px; }
+@keyframes aurora-1 { to { transform: translate(280px, 170px) scale(1.25); } }
+@keyframes aurora-2 { to { transform: translate(-260px, 140px) scale(0.8); } }
+@keyframes aurora-3 { to { transform: translate(-200px, -220px) scale(1.3); } }
+
+/* Background 8 · Horizon grid: a glowing horizon over a grid floor that
+   scrolls toward the viewer. */
+.hz-glow { position: absolute; left: 50%; top: 56%; width: 980px; height: 340px; transform: translate(-50%, -50%); border-radius: 50%; background: radial-gradient(ellipse, rgba(99, 102, 241, 0.3), rgba(99, 102, 241, 0) 70%); opacity: 0.8; transition: opacity 0.6s ease; }
+.horizon-bg.is-busy .hz-glow { opacity: 1; }
+.hz-stars { position: absolute; left: 0; right: 0; top: 0; height: 52%; background-image: radial-gradient(rgba(232, 237, 247, 0.5) 1px, rgba(232, 237, 247, 0) 1.6px), radial-gradient(rgba(103, 212, 238, 0.4) 1px, rgba(103, 212, 238, 0) 1.6px); background-size: 140px 110px, 210px 170px; background-position: 20px 30px, 90px 64px; animation: hz-twinkle 3.5s ease-in-out infinite alternate; }
+.hz-floor-wrap { position: absolute; left: 0; right: 0; top: 56%; bottom: 0; overflow: hidden; perspective: 360px; perspective-origin: 50% 0; -webkit-mask-image: linear-gradient(to bottom, transparent, #000 65%); mask-image: linear-gradient(to bottom, transparent, #000 65%); }
+.hz-floor { position: absolute; left: -100%; right: -100%; top: 0; height: 370px; transform-origin: 50% 0; transform: rotateX(72deg); background-image: linear-gradient(rgba(99, 102, 241, 0.45) 1px, transparent 1px), linear-gradient(90deg, rgba(103, 212, 238, 0.35) 1px, transparent 1px); background-size: 60px 60px; animation: hz-floor 2.6s linear infinite; }
+.hz-line { position: absolute; left: 0; right: 0; top: 56%; height: 1px; background: linear-gradient(90deg, rgba(103, 212, 238, 0), rgba(103, 212, 238, 0.75), rgba(103, 212, 238, 0)); box-shadow: 0 0 22px 3px rgba(103, 212, 238, 0.25); }
+@keyframes hz-floor { from { transform: rotateX(72deg) translateY(-60px); } to { transform: rotateX(72deg) translateY(0); } }
+@keyframes hz-twinkle { from { opacity: 0.45; } to { opacity: 1; } }
+
+/* Local preview only: picks the chat background (not in production builds). */
+.bg-picker { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--syn-muted); }
+.bg-picker select {
+  height: 32px; padding: 0 8px; border-radius: 9px;
+  border: 1px solid rgba(103, 212, 238, 0.35); background: var(--syn-surface);
+  color: var(--syn-text); font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.bg-picker + .conv-count { margin-left: 12px; }
+@media (max-width: 767px) { .bg-picker > span { display: none; } }
+/* Darkens the middle column a little so answers stay easy to read. */
+.chat-stage::after {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: radial-gradient(ellipse 55% 65% at 50% 45%, rgba(8, 13, 25, 0.55), rgba(8, 13, 25, 0) 75%);
 }
 
 .msg {
@@ -927,7 +1002,24 @@ a { color: var(--syn-cyan); }
   background: linear-gradient(115deg, rgba(99, 102, 241, 0.85), rgba(39, 139, 219, 0.6), rgba(103, 212, 238, 0.55));
   box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.12), 0 18px 50px rgba(0, 0, 0, 0.35);
 }
-.composer-shell.is-busy { background: var(--syn-primary-line); box-shadow: none; }
+/* Thinking ring: while an answer is written, a light sweeps around the border. */
+.composer-shell.is-busy {
+  position: relative; overflow: hidden;
+  background: var(--syn-primary-line);
+  box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.10);
+}
+.composer-shell.is-busy::before {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 120%; aspect-ratio: 1;
+  background: conic-gradient(rgba(99, 102, 241, 0) 0deg 170deg, var(--syn-primary) 270deg, var(--syn-cyan) 335deg, rgba(103, 212, 238, 0) 360deg);
+  transform: translate(-50%, -50%);
+  animation: ring-sweep 2.4s linear infinite;
+}
+.composer-shell.is-busy > .composer { position: relative; }
+@keyframes ring-sweep {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to   { transform: translate(-50%, -50%) rotate(360deg); }
+}
 .composer-shell.voice-active { background: rgba(103, 212, 238, 0.6); box-shadow: 0 0 0 4px var(--syn-cyan-tint); }
 .composer {
   display: flex; flex-direction: column; gap: 8px;
