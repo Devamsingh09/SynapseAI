@@ -9,6 +9,7 @@ from pydantic import BaseModel, field_validator
 from langchain_core.messages import HumanMessage, AIMessage
 import uuid
 import json
+import logging
 import asyncio
 import threading
 
@@ -510,6 +511,8 @@ async def voice_tts(req: TtsRequest):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        logging.getLogger("voice").warning("[tts] /voice/tts failed: %s: %s (voice %s)",
+                                           type(e).__name__, str(e)[:120], req.voice)
         raise HTTPException(status_code=500, detail=f"TTS failed: {e}")
 
     return Response(content=audio, media_type="audio/mpeg")
