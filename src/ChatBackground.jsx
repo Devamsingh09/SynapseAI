@@ -9,15 +9,14 @@ import { useEffect, useRef, useState } from "react";
  */
 export const BACKGROUNDS = [
   { id: "constellation", label: "1 · Neural constellation" },
-  { id: "aurora",        label: "7 · Aurora" },
   { id: "horizon",       label: "8 · Horizon grid" },
 ];
 
 /** Which background shows at a given hour (0–23) of the user's local day. */
 export function backgroundForHour(hour) {
-  if (hour >= 5 && hour < 12) return "aurora";         // morning: calm, soft light
-  if (hour >= 12 && hour < 17) return "constellation"; // afternoon: the neural network
-  return "horizon";                                    // evening and night
+  return hour >= 5 && hour < 17
+    ? "constellation" // day: the neural network
+    : "horizon";      // evening and night
 }
 
 /** The background for the current hour; rechecked every minute and on return to the tab. */
@@ -167,16 +166,7 @@ function CanvasBackground({ scene, busy }) {
   return <canvas ref={canvasRef} className="chat-bg" aria-hidden="true" />;
 }
 
-// ── 7 · Aurora and 8 · Horizon grid are plain CSS (see index.css) ──
-function AuroraBackground({ busy }) {
-  return (
-    <div className={`chat-bg aurora-bg ${busy ? "is-busy" : ""}`} aria-hidden="true">
-      <span className="aurora-blob a1" /><span className="aurora-blob a2" /><span className="aurora-blob a3" />
-      <span className="aurora-dots" />
-    </div>
-  );
-}
-
+// ── 8 · Horizon grid is plain CSS (see index.css) ──
 function HorizonBackground({ busy }) {
   return (
     <div className={`chat-bg horizon-bg ${busy ? "is-busy" : ""}`} aria-hidden="true">
@@ -188,7 +178,6 @@ function HorizonBackground({ busy }) {
 }
 
 export default function ChatBackground({ variant, busy = false }) {
-  if (variant === "aurora") return <AuroraBackground busy={busy} />;
   if (variant === "horizon") return <HorizonBackground busy={busy} />;
   return <CanvasBackground scene={constellation} busy={busy} />;
 }
