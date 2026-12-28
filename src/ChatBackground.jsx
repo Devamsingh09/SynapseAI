@@ -1,38 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
 /**
- * Animated backgrounds for the conversation area (behind the messages and the
- * composer only). Which one shows depends on the time of day on the user's
- * own clock. While `busy` (an answer is being written) each one speeds up or
- * brightens. All of them stay still with Reduce Motion on, and the canvas one
- * pauses while the tab is hidden.
+ * Animated "neural constellation" behind the conversation (the messages and
+ * the composer only): drifting nodes, faint links between near neighbours,
+ * and small signals that travel along the links. While `busy` (an answer is
+ * being written) it speeds up and fires more signals. It stays still with
+ * Reduce Motion on and pauses while the tab is hidden.
  */
-export const BACKGROUNDS = [
-  { id: "constellation", label: "1 · Neural constellation" },
-  { id: "horizon",       label: "8 · Horizon grid" },
-];
-
-/** Which background shows at a given hour (0–23) of the user's local day. */
-export function backgroundForHour(hour) {
-  return hour >= 5 && hour < 17
-    ? "constellation" // day: the neural network
-    : "horizon";      // evening and night
-}
-
-/** The background for the current hour; rechecked every minute and on return to the tab. */
-export function useTimeOfDayBackground() {
-  const [variant, setVariant] = useState(() => backgroundForHour(new Date().getHours()));
-  useEffect(() => {
-    const check = () => setVariant(backgroundForHour(new Date().getHours()));
-    const timer = setInterval(check, 60 * 1000);
-    document.addEventListener("visibilitychange", check);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", check);
-    };
-  }, []);
-  return variant;
-}
 
 const FRAME_MS = 1000 / 30; // the drift is slow; 30 fps looks the same as 60
 const TAU = Math.PI * 2;
@@ -53,7 +27,7 @@ function glow(ctx, x, y, r, rgb, alpha) {
   ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
 }
 
-// ── 1 · Neural constellation: drifting nodes, links, signals along links ──
+// Drifting nodes, links between near neighbours, signals along the links.
 const LINK = 150, BANDS = 6;
 const constellation = {
   init(w, h) {
@@ -166,18 +140,6 @@ function CanvasBackground({ scene, busy }) {
   return <canvas ref={canvasRef} className="chat-bg" aria-hidden="true" />;
 }
 
-// ── 8 · Horizon grid is plain CSS (see index.css) ──
-function HorizonBackground({ busy }) {
-  return (
-    <div className={`chat-bg horizon-bg ${busy ? "is-busy" : ""}`} aria-hidden="true">
-      <span className="hz-glow" /><span className="hz-stars" />
-      <span className="hz-floor-wrap"><span className="hz-floor" /></span>
-      <span className="hz-line" />
-    </div>
-  );
-}
-
-export default function ChatBackground({ variant, busy = false }) {
-  if (variant === "horizon") return <HorizonBackground busy={busy} />;
+export default function ChatBackground({ busy = false }) {
   return <CanvasBackground scene={constellation} busy={busy} />;
 }

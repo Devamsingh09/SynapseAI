@@ -19,7 +19,7 @@ import { LoginPage, SignupPage, VerifyEmailPage, ForgotPasswordPage, ResetPasswo
 import { BrandMark, Wordmark } from "./Brand";
 import ToolDirectory, { TOOLS } from "./ToolDirectory";
 import FeedbackPage from "./FeedbackPage";
-import ChatBackground, { BACKGROUNDS, useTimeOfDayBackground } from "./ChatBackground";
+import ChatBackground from "./ChatBackground";
 import {
   PlusIcon, MenuIcon, CloseIcon, ChatIcon, ToolsIcon, TrashIcon, PencilIcon, PaperclipIcon,
   MicIcon, SendIcon, StopIcon, LogoutIcon, ChevronUpIcon, ChevronDownIcon, FileIcon, ImageIcon,
@@ -170,10 +170,6 @@ function readPref(key, fallback) {
 function writePref(key, value) {
   try { localStorage.setItem(key, value); } catch { /* storage blocked: fine */ }
 }
-
-// Background picker for previewing each pattern ("auto" = by time of day):
-// local `npm start` only, never in a production build.
-const SHOW_BG_PICKER = process.env.NODE_ENV === "development";
 
 // ═══════════════════════════════════════════════════════
 // TOP BAR
@@ -559,7 +555,7 @@ function Sidebar({
 // ═══════════════════════════════════════════════════════
 // CONVERSATION HEADER (title · rename · delete)
 // ═══════════════════════════════════════════════════════
-function ConversationHeader({ title, count, onRename, onDelete, extra = null }) {
+function ConversationHeader({ title, count, onRename, onDelete }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(title);
   const [error, setError] = useState(null);
@@ -608,7 +604,6 @@ function ConversationHeader({ title, count, onRename, onDelete, extra = null }) 
         </button>
       )}
       {error && <span className="conv-error" role="alert">{error}</span>}
-      {extra}
       <span className="conv-count">{count} {count === 1 ? "message" : "messages"}</span>
       <button type="button" className="icon-btn bordered" onClick={onDelete} aria-label="Delete conversation" title="Delete conversation">
         <TrashIcon size={15} />
@@ -1100,12 +1095,6 @@ function ChatApp() {
   const [input,       setInput]       = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed,   setCollapsed]   = useState(() => readPref("synapse_sidebar", "open") === "collapsed");
-  const timeBackground = useTimeOfDayBackground();
-  const [bgPreview,   setBgPreview]   = useState(() => {
-    const saved = SHOW_BG_PICKER ? readPref("synapse_bg", "auto") : "auto";
-    return BACKGROUNDS.some(b => b.id === saved) ? saved : "auto";
-  });
-  const bgVariant = bgPreview === "auto" ? timeBackground : bgPreview;
   const [view,        setView]        = useState("assistant"); // "assistant" | "tools" | "feedback"
   const [historyStatus, setHistoryStatus] = useState("loading"); // loading | ready | error
   const [historyReload, setHistoryReload] = useState(0);
@@ -1901,18 +1890,9 @@ function ChatApp() {
                 count={messages.length}
                 onRename={t => renameThread(threadId, t)}
                 onDelete={deleteCurrent}
-                extra={SHOW_BG_PICKER && (
-                  <label className="bg-picker" title="Background preview (local only)">
-                    <span>Background</span>
-                    <select value={bgPreview} onChange={e => { setBgPreview(e.target.value); writePref("synapse_bg", e.target.value); }}>
-                      <option value="auto">{`Auto (time of day) · ${BACKGROUNDS.find(b => b.id === timeBackground)?.label}`}</option>
-                      {BACKGROUNDS.map(b => <option key={b.id} value={b.id}>{b.label}</option>)}
-                    </select>
-                  </label>
-                )}
               />
               <div className="chat-stage">
-              <ChatBackground variant={bgVariant} busy={streaming} />
+              <ChatBackground busy={streaming} />
               <div className="messages" ref={scrollerRef} onScroll={handleMessagesScroll}
                    onWheel={pauseFollowOnWheel} onTouchMove={pauseFollowOnTouch}>
                 {messages.map((m, i) => (
