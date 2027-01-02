@@ -7,7 +7,6 @@ from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, UploadFil
 from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from langchain_core.messages import HumanMessage, AIMessage
 import uuid
 import json
 import logging
@@ -19,9 +18,10 @@ import google_auth
 import email_service
 import feedback
 import keepalive
+import memory
 import thread_titles
 from chatbot_backend import (
-    chatbot,
+    sync_memory,
     retrieve_all_threads,
     delete_thread_data,
     generate_title,
@@ -194,20 +194,15 @@ class FeedbackRequest(BaseModel):
 
 
 def _load_thread_history(thread_id: str) -> dict:
-    state = chatbot.get_state(config={"configurable": {"thread_id": thread_id}})
-    history = state.values.get("messages", [])
-
+    # From long-term memory: the graph state only has the recent messages.
+    sync_memory(thread_id)
     messages = []
-    for msg in history:
-        if isinstance(msg, HumanMessage):
-            messages.append({"role": "user", "content": msg.content})
-        elif isinstance(msg, AIMessage) and msg.content:
-            content = msg.content
-            if msg.additional_kwargs.get("interrupted") and content.endswith(INTERRUPTED_MARK):
-                # Voice reply cut short: shown as what the user heard, marked.
-                messages.append({"role": "assistant", "content": content[: -len(INTERRUPTED_MARK)], "interrupted": True})
-                continue
-            messages.append({"role": "assistant", "content": content})
+    for msg in memory.history(thread_id):
+        if msg.pop("interrupted"):
+            # Voice reply cut short: shown as what the user heard, marked.
+            msg["content"] = msg["content"].removesuffix(INTERRUPTED_MARK)
+            msg["interrupted"] = True
+        messages.append(msg)
 
     # Stored title first. Only threads that never got one (e.g. created
     # before titles were persisted) are titled here — once — and saved.

@@ -10,7 +10,7 @@ An AI assistant that picks the right tool for a question, checks whether it has 
 - **Evidence check.** When a tool fails, a question has several parts, or several tools were used, a small model looks for what is still missing before the agent answers.
 - **Live streaming.** Replies appear as they are generated, and you can stop one midway and keep the partial answer.
 - **Filtered web search.** Results are cleaned, split into passages, scored for relevance and de-duplicated, so the model only reads the useful parts.
-- **Conversation memory.** Chats are saved per user, and older messages are folded into a running summary.
+- **Conversation memory.** Chats are saved per user, and every message is kept. The model sees the recent ones, short facts about the user, and older messages that match the question.
 - **Voice mode.** Talk to the assistant and interrupt it as you would a person. The server works out when you have finished speaking. It tells a real interruption apart from "hmm" or a cough. It adjusts its answers to the tone of your voice. See [backend/voice/README.md](backend/voice/README.md).
 - **File uploads.** Ask about a PDF, a Word document or an image.
 - **Accounts.** Email and password login, with email verification by code or link, and password reset.
@@ -27,7 +27,7 @@ An AI assistant that picks the right tool for a question, checks whether it has 
 
 ### How the agent works
 
-![How the SynapseAI agent works: the chat model answers or calls one of 10 tools. After each tool result the agent returns to the model, runs an evidence check, or is forced to give a final answer when the limit is reached. Long chats are then summarised into memory.](docs/agent-architecture.png)
+![How the SynapseAI agent works: the chat model answers or calls one of 10 tools. After each tool result the agent returns to the model, runs an evidence check, or is forced to give a final answer when the limit is reached. Older messages then move to long-term memory.](docs/agent-architecture.png)
 
 The agent always finishes. Each turn allows at most 2 evidence checks and 4 tool results; after that, a model with no tools attached has to write the final answer. See [docs/ADAPTIVE_LOOP.md](docs/ADAPTIVE_LOOP.md) for the full design.
 
@@ -38,7 +38,7 @@ The agent always finishes. Each turn allows at most 2 evidence checks and 4 tool
 | Frontend | React 18, hosted on Vercel |
 | Backend | Python, FastAPI, hosted on AWS EC2 with Docker and Caddy |
 | Agent | LangGraph and LangChain |
-| Models (on Groq) | `gpt-oss-120b` for answers, `gpt-oss-20b` for checks and summaries, Qwen as backup and for images |
+| Models (on Groq) | `gpt-oss-120b` for answers, `gpt-oss-20b` for checks and remembering facts, Qwen as backup and for images |
 | Search | Tavily for the web; FAISS and MiniLM embeddings for the PDF |
 | Storage | SQLite |
 | Login | bcrypt passwords and a JWT in an HttpOnly cookie |
@@ -123,7 +123,8 @@ SynapseAI/
 ├── public/              Static files for the React app
 ├── backend/             FastAPI server, agent, tools and tests
 │   ├── main.py              API routes
-│   ├── chatbot_backend.py   Agent graph, models and memory
+│   ├── chatbot_backend.py   Agent graph and models
+│   ├── memory.py            Long-term memory: all messages, search, facts
 │   ├── adaptive_loop.py     Evidence check and its limits
 │   ├── tools.py             The agent's tools
 │   ├── web_search_service.py   Web search filtering
@@ -146,7 +147,6 @@ SynapseAI/
 
 - PDF search covers one built-in document, a chapter on data science ethics. Text from files you upload is added to the chat instead of the search index.
 - The backend runs as a single server process. Running several would need a shared database such as Postgres, and Redis for locks and stop signals.
-- After a page reload, long chats show only recent messages, because older ones are kept as a summary.
 - Voice mode takes about 2 to 2.5 seconds from the end of your question to the first spoken word, mostly for the language model and edge-tts. Speech recognition uses the browser's Web Speech API, which in Chrome sends audio to Google. Phones and the Android app use a simpler turn-by-turn voice mode.
 
 ## Credits

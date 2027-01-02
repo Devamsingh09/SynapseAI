@@ -3,7 +3,7 @@ Integration tests for the adaptive-loop graph wiring in chatbot_backend.py.
 
 These tests build a SEPARATE compiled graph that reuses the exact same node
 functions (chat_node, adaptive_evaluator_node, force_finalize_node,
-route_after_tools, should_summarize) and edge topology as production, but:
+route_after_tools, route_after_answer) and edge topology as production, but:
   - swaps the real (network-calling) tools for a single fake in-memory tool
   - uses an in-memory MemorySaver checkpointer instead of the real chatbot.db
   - monkeypatches the chat LLM and the evaluator so nothing calls Groq
@@ -38,14 +38,14 @@ def _build_test_graph():
     graph.add_node("tools", ToolNode([fake_search]))
     graph.add_node("adaptive_evaluator", cb.adaptive_evaluator_node)
     graph.add_node("force_finalize", cb.force_finalize_node)
-    graph.add_node("summarize_conversation", cb.summarize_conversation)
+    graph.add_node("trim_history", cb.trim_history)
 
     graph.add_edge(START, "chat_node")
-    graph.add_conditional_edges("chat_node", cb.should_summarize)
+    graph.add_conditional_edges("chat_node", cb.route_after_answer)
     graph.add_conditional_edges("tools", cb.route_after_tools)
     graph.add_edge("adaptive_evaluator", "chat_node")
-    graph.add_conditional_edges("force_finalize", cb.should_summarize)
-    graph.add_edge("summarize_conversation", END)
+    graph.add_conditional_edges("force_finalize", cb.route_after_answer)
+    graph.add_edge("trim_history", END)
     return graph.compile(checkpointer=MemorySaver())
 
 

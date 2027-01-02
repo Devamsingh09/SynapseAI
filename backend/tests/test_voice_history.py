@@ -28,13 +28,13 @@ def _graph():
     g.add_node("tools", ToolNode([lookup]))
     g.add_node("adaptive_evaluator", cb.adaptive_evaluator_node)
     g.add_node("force_finalize", cb.force_finalize_node)
-    g.add_node("summarize_conversation", cb.summarize_conversation)
+    g.add_node("trim_history", cb.trim_history)
     g.add_edge(START, "chat_node")
-    g.add_conditional_edges("chat_node", cb.should_summarize)
+    g.add_conditional_edges("chat_node", cb.route_after_answer)
     g.add_conditional_edges("tools", cb.route_after_tools)
     g.add_edge("adaptive_evaluator", "chat_node")
-    g.add_conditional_edges("force_finalize", cb.should_summarize)
-    g.add_edge("summarize_conversation", END)
+    g.add_conditional_edges("force_finalize", cb.route_after_answer)
+    g.add_edge("trim_history", END)
     return g.compile(checkpointer=MemorySaver())
 
 

@@ -1,7 +1,10 @@
 .env
 chatbot.db
-chatbot.db-wal
-chatbot.db-shm
+memory.db
+chatbot.db
+memory.db-wal
+chatbot.db
+memory.db-shm
 auth.db
 auth.db-wal
 auth.db-shm

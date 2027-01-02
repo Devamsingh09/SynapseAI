@@ -1,5 +1,6 @@
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TypedDict, Annotated, Literal, Iterator, Tuple, Optional
 
@@ -31,6 +32,7 @@ from tools import (
     convert_currency,
     github_search,
     geo_lookup,
+    get_embeddings,
 )
 from adaptive_loop import (
     ADAPTIVE_LOOP_ENABLED_DEFAULT,
@@ -50,6 +52,7 @@ from adaptive_loop import (
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_BACKEND_DIR, ".env"), override=True)
 
+import memory
 import groq
 from langchain_groq import ChatGroq
 
@@ -72,8 +75,7 @@ ADAPTIVE_LOOP_RECURSION_LIMIT = 30
 
 def _make_groq(model: str, streaming: bool = True, timeout: int = 120, max_tokens: int = 1024) -> ChatGroq:
     # No retries inside the client: they wait silently and can't be stopped.
-    # Chat calls are retried by _ask_models; the history summary just runs
-    # after the next turn instead.
+    # Chat calls are retried by _ask_models.
     return ChatGroq(
         model=model,
         temperature=0,
@@ -128,9 +130,8 @@ CHAT_MODELS = [_chat_model(name) for name in
 # 3. DEFINE STATE
 class ChatState(TypedDict):
     messages: Annotated[list, add_messages]
-    summary: str
     # Adaptive loop — per-turn only, reset on every new user message (see
-    # iter_chat_stream). Never mixed into `messages`/summarization so the
+    # iter_chat_stream). Never mixed into `messages`, so the
     # user never sees internal control instructions.
     adaptive_feedback: str
     adaptive_iteration: int
@@ -260,7 +261,7 @@ def _unpack_stream_event(event) -> Tuple[str, object]:
 
 
 # Nodes whose output, when it is an AIMessage without tool calls, is the final
-# answer of the turn (see should_summarize: nothing but the summary follows).
+# answer of the turn (see route_after_answer: nothing but trimming follows).
 _ANSWER_NODES = ("chat_node", "force_finalize")
 
 
@@ -296,10 +297,9 @@ def iter_chat_stream(
     voice_hint: optional style hint from the voice layer (tone of voice), added
     to the system prompt in voice mode only.
 
-    ('done', None) comes as soon as the answer is complete. If the history then
-    needs summarising, that runs after 'done' with nothing more yielded, and the
-    thread lock is held until it finishes, so the next turn sees the summary.
-    Callers must keep iterating to the end (both in main.py and voice/ do).
+    ('done', None) comes as soon as the answer is complete. Storing the turn in
+    long-term memory (memory.py) follows with nothing more yielded, so callers
+    must keep iterating to the end (both in main.py and voice/ do).
     """
     stop_event = stop_event or threading.Event()
     config = {
@@ -327,12 +327,11 @@ def iter_chat_stream(
                 "messages": [HumanMessage(content=message)],
                 # Reset per-turn adaptive state on every new user message so
                 # it never leaks across turns via SQLite thread persistence.
-                # `summary` is intentionally NOT included here — long-term
-                # memory must persist across turns.
                 "adaptive_feedback": "",
                 "adaptive_iteration": 0,
                 "adaptive_loop_enabled": ADAPTIVE_LOOP_ENABLED_DEFAULT,
             }
+            config["configurable"]["memory_context"] = _recall(thread_id, message, config)
             for event in chatbot.stream(
                 graph_input,
                 config=config,
@@ -340,7 +339,7 @@ def iter_chat_stream(
             ):
                 mode, payload = _unpack_stream_event(event)
                 if answered:
-                    continue            # only the history summary is left; it runs unseen
+                    continue            # only trimming is left; it runs unseen
 
                 if mode == "updates":
                     if _is_final_answer(payload):
@@ -375,8 +374,8 @@ def iter_chat_stream(
             if not answered:
                 yield ("done", None)
         except Exception as exc:
-            if answered:                # the summary failed; the answer was already delivered
-                print(f"[chat_stream] summary failed after the answer: thread={thread_id}: "
+            if answered:                # the answer was already delivered
+                print(f"[chat_stream] trimming failed after the answer: thread={thread_id}: "
                       f"{type(exc).__name__}: {exc}", flush=True)
                 return
             # flush=True: this generator runs inside a ThreadPoolExecutor
@@ -389,6 +388,83 @@ def iter_chat_stream(
             with _active_stop_guard:
                 if _active_stop_events.get(thread_id) is stop_event:
                     del _active_stop_events[thread_id]
+            _remember(thread_id, config)
+
+
+# ── Long-term memory (memory.py) ─────────────────────────────────────────────
+# A failure here is logged and never costs the user their answer.
+_memory_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory")
+
+
+def _owner(thread_id: str) -> Optional[int]:
+    import auth
+    return auth.get_thread_owner(thread_id)
+
+
+def _all_messages_ever(config) -> list:
+    """Everything a chat said, including what was removed from its state to
+    keep prompts short: older checkpoints still have it. Messages removed on
+    purpose (voice: an answer nobody heard) stay removed."""
+    messages: dict = {}
+    previous: set = set()
+    for checkpoint in reversed(list(chatbot.get_state_history(config))):
+        current = {m.id: m for m in checkpoint.values.get("messages", [])}
+        if (checkpoint.metadata or {}).get("source") == "update":
+            for gone in previous - set(current):
+                messages.pop(gone, None)
+        messages.update(current)
+        previous = set(current)
+    return list(messages.values())
+
+
+def sync_memory(thread_id: str) -> None:
+    """Bring the stored messages of a chat up to date with its state."""
+    config = {"configurable": {"thread_id": thread_id}}
+    memory.adopt_thread(thread_id, lambda: _all_messages_ever(config))
+    memory.archive(thread_id, chatbot.get_state(config).values.get("messages", []))
+
+
+def _recall(thread_id: str, question: str, config) -> str:
+    try:
+        sync_memory(thread_id)
+        recent = [m.id for m in chatbot.get_state(config).values.get("messages", [])]
+        return memory.prompt_context(thread_id, _owner(thread_id), question, recent, get_embeddings())
+    except Exception as exc:
+        print(f"[memory] recall failed: thread={thread_id}: {type(exc).__name__}: {exc}", flush=True)
+        return ""
+
+
+def _remember(thread_id: str, config) -> None:
+    try:
+        memory.archive(thread_id, chatbot.get_state(config).values.get("messages", []))
+        _memory_worker.submit(_digest, thread_id)
+    except Exception as exc:
+        print(f"[memory] storing failed: thread={thread_id}: {type(exc).__name__}: {exc}", flush=True)
+
+
+def _digest(thread_id: str) -> None:
+    """In the background: make new messages searchable and learn from them."""
+    try:
+        memory.index(thread_id, get_embeddings())
+        if memory.facts_due(thread_id):
+            memory.update_facts(thread_id, _owner(thread_id), _ask_for_facts)
+    except ModelsBusy:
+        pass                            # the same messages are read after a later turn
+    except Exception as exc:
+        print(f"[memory] update failed: thread={thread_id}: {type(exc).__name__}: {exc}", flush=True)
+
+
+def _ask_for_facts(prompt: str) -> str:
+    def calls_for(model):
+        # gpt-oss misses facts when it thinks less than this; Qwen needs none.
+        thinking = {"reasoning_effort": "medium" if "gpt-oss" in model.name else "none"}
+        return [lambda _: model.plain.invoke([HumanMessage(content=prompt)], max_tokens=900, **thinking)]
+
+    # The backups first: the best model is kept for answering.
+    reply = _ask_models(calls_for, None, max_wait=0, models=CHAT_MODELS[1:] + CHAT_MODELS[:1])
+    if (reply.response_metadata or {}).get("finish_reason") == "length":
+        raise ValueError("the answer was cut off")
+    return extract_ai_text(reply.content)
 
 
 # ── Model busy (rate limits) ─────────────────────────────────────────────────
@@ -431,13 +507,14 @@ def _error_message(exc: Exception) -> str:
 _model_free_at: dict = {}       # model name → time.monotonic() when its limit allows a request again
 
 
-def _ask_models(calls_for, writer, should_stop=None, max_wait: float = BUSY_MAX_WAIT_SEC):
+def _ask_models(calls_for, writer, should_stop=None, max_wait: float = BUSY_MAX_WAIT_SEC, models=None):
     """Get an answer from the first model that has room.
 
     calls_for(model) lists the ways to ask it, each a function of a writer; the
     next way is used when the model botches a tool call. When every model is at
     its limit, waits up to max_wait seconds in all. Nothing is tried again once
     part of an answer was shown. Returns None if stopped."""
+    models = models or CHAT_MODELS
     deadline = time.monotonic() + max_wait
     shown = False
 
@@ -468,7 +545,7 @@ def _ask_models(calls_for, writer, should_stop=None, max_wait: float = BUSY_MAX_
 
     while True:
         last_error = None
-        for model in CHAT_MODELS:
+        for model in models:
             if _model_free_at.get(model.name, 0) > time.monotonic():
                 continue
             for call in calls_for(model):
@@ -484,14 +561,14 @@ def _ask_models(calls_for, writer, should_stop=None, max_wait: float = BUSY_MAX_
                     break
                 except Exception as exc:
                     # A backup model may also refuse a request the main one accepts.
-                    backup = model is not CHAT_MODELS[0] and isinstance(exc, groq.APIStatusError)
+                    backup = model is not models[0] and isinstance(exc, groq.APIStatusError)
                     if shown or not (_is_groq_tool_failure(exc) or backup):
                         raise
                     last_error = exc
         if last_error:
             raise last_error
         # Spread out, so everyone who was turned away doesn't return at once.
-        wait = max(0.0, min(_model_free_at[m.name] for m in CHAT_MODELS) - time.monotonic())
+        wait = max(0.0, min(_model_free_at[m.name] for m in models) - time.monotonic())
         delay = wait + random.uniform(0.1, 1.5)
         if time.monotonic() + delay > deadline:
             raise ModelsBusy(wait)
@@ -696,28 +773,24 @@ def _busy_wait(voice_mode: bool) -> dict:
     return {"max_wait": BUSY_MAX_WAIT_VOICE_SEC} if voice_mode else {}
 
 
+def _system_message(config: RunnableConfig, adaptive_feedback: str) -> SystemMessage:
+    settings = (config or {}).get("configurable", {})
+    parts = [SYSTEM_PROMPT, _reference_datetime_context()]
+    if settings.get("voice_mode"):
+        parts += [VOICE_ADDENDUM, settings.get("voice_hint")]
+    parts.append(settings.get("memory_context"))
+    if adaptive_feedback:
+        parts.append(f"Adaptive feedback:\n{adaptive_feedback}")
+    return SystemMessage(content="\n\n".join(p for p in parts if p))
+
+
 def chat_node(state: ChatState, config: RunnableConfig):
     """Main Chat Node — streams Groq tokens to the client while building the final AIMessage."""
     if _stop_requested(config):
         return {"messages": []}
-    summary = state.get("summary", "")
-    messages = state["messages"]
     adaptive_feedback = state.get("adaptive_feedback", "")
-
     voice_mode = bool((config or {}).get("configurable", {}).get("voice_mode", False))
-    system_parts = [SYSTEM_PROMPT, _reference_datetime_context()]
-    if voice_mode:
-        system_parts.append(VOICE_ADDENDUM)
-        voice_hint = (config or {}).get("configurable", {}).get("voice_hint")
-        if voice_hint:
-            system_parts.append(voice_hint)
-    if summary:
-        system_parts.append(f"Long-Term Memory (Summary of past events):\n{summary}")
-    if adaptive_feedback:
-        system_parts.append(f"Adaptive feedback:\n{adaptive_feedback}")
-
-    system_msg = SystemMessage(content="\n\n".join(system_parts))
-    messages = [system_msg] + messages
+    messages = [_system_message(config, adaptive_feedback)] + state["messages"]
 
     writer = get_stream_writer()
     if adaptive_feedback and writer:
@@ -774,22 +847,8 @@ def force_finalize_node(state: ChatState, config: RunnableConfig):
     if writer:
         writer({"status": "finalizing"})
 
-    summary = state.get("summary", "")
-    messages = state["messages"]
-
     voice_mode = bool((config or {}).get("configurable", {}).get("voice_mode", False))
-    system_parts = [SYSTEM_PROMPT, _reference_datetime_context()]
-    if voice_mode:
-        system_parts.append(VOICE_ADDENDUM)
-        voice_hint = (config or {}).get("configurable", {}).get("voice_hint")
-        if voice_hint:
-            system_parts.append(voice_hint)
-    if summary:
-        system_parts.append(f"Long-Term Memory (Summary of past events):\n{summary}")
-    system_parts.append(f"Adaptive feedback:\n{format_force_finalize_instruction()}")
-
-    system_msg = SystemMessage(content="\n\n".join(system_parts))
-    full_messages = [system_msg] + messages
+    full_messages = [_system_message(config, format_force_finalize_instruction())] + state["messages"]
 
     # `plain` has no tools bound — it physically
     # cannot emit a tool call, guaranteeing this node terminates the loop.
@@ -829,21 +888,6 @@ def route_after_tools(state: ChatState) -> Literal["adaptive_evaluator", "force_
     return "chat_node"
 
 
-def _messages_to_plain_text(messages) -> str:
-    """Convert LangChain messages to plain 'role: content' text — no metadata,
-    no tool_call payloads, no repr() junk — before sending to the summarizer."""
-    lines = []
-    for m in messages:
-        role = getattr(m, "type", None) or m.__class__.__name__
-        text = extract_ai_text(getattr(m, "content", ""))
-        if not text and getattr(m, "tool_calls", None):
-            names = ", ".join(tc.get("name", "?") for tc in m.tool_calls)
-            text = f"[called tool(s): {names}]"
-        if text:
-            lines.append(f"{role}: {text}")
-    return "\n".join(lines)
-
-
 _RAW_WINDOW_CHAR_BUDGET = 4000
 
 
@@ -865,72 +909,31 @@ def _split_by_char_budget(messages, budget: int):
             break
         kept.append(m)
         total += size
-    kept.reverse()
     cutoff = len(messages) - len(kept)
-
-    if not any(isinstance(m, HumanMessage) for m in kept):
-        for i in range(cutoff - 1, -1, -1):
-            if isinstance(messages[i], HumanMessage):
-                cutoff = i
-                kept = messages[cutoff:]
-                break
-
-    return messages[:cutoff], kept
+    # Start with a question: an answer without it, or a tool result without
+    # its call, would only confuse the model.
+    starts = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    cutoff = next((i for i in starts if i >= cutoff), starts[-1] if starts else 0)
+    return messages[:cutoff], messages[cutoff:]
 
 
-def summarize_conversation(state: ChatState, config: RunnableConfig):
-    """Compresses old messages into a summary. Only runs once a turn has fully
-    completed (see should_summarize) — never mid-tool-loop."""
-    summary = state.get("summary", "")
-    if _stop_requested(config):  # a stopped turn ends now; summarize after the next one
-        return {"summary": summary}
+def trim_history(state: ChatState, config: RunnableConfig):
+    """Keep only the recent messages in the state, and so in the prompt. All of
+    them stay in long-term memory; if they can't be stored, nothing is removed."""
+    thread_id = str(config["configurable"]["thread_id"])
+    memory.archive(thread_id, state["messages"])
+    older, _recent = _split_by_char_budget(state["messages"], _RAW_WINDOW_CHAR_BUDGET)
+    return {"messages": [RemoveMessage(id=m.id) for m in older]}
+
+
+def route_after_answer(state: ChatState) -> Literal["tools", "trim_history", END]:
+    """To the tools if the model asked for one. Otherwise the turn is complete,
+    and the history is trimmed for the next one if it has grown too long."""
     messages = state["messages"]
-
-    messages_to_summarize, _kept_raw = _split_by_char_budget(messages, _RAW_WINDOW_CHAR_BUDGET)
-
-    if not messages_to_summarize:
-        return {"summary": summary}
-
-    plain_text = _messages_to_plain_text(messages_to_summarize)
-
-    if summary:
-        prompt = (
-            f"Current Summary: {summary}\n\n"
-            "New lines to add:\n"
-            f"{plain_text}\n\n"
-            "INSTRUCTION: Rewrite the summary (do not just append). Keep it under ~250 words. "
-            "PRESERVE specific entities (names, dates, errors, code snippets). Do not lose technical details."
-        )
-    else:
-        prompt = (
-            "Create a summary of this conversation in under ~250 words. "
-            "PRESERVE specific entities (names, dates, errors, code snippets).\n\n"
-            f"Lines:\n{plain_text}"
-        )
-
-    response = summary_llm.invoke(
-        [HumanMessage(content=prompt)],
-        max_tokens=400,
-    )
-    new_summary = response.content
-
-    delete_messages = [RemoveMessage(id=m.id) for m in messages_to_summarize]
-
-    return {"summary": new_summary, "messages": delete_messages}
-
-
-def should_summarize(state: ChatState) -> Literal["tools", "summarize_conversation", END]:
-    """Routes to tool execution if the model requested it. Once the turn is fully
-    complete (no more tool calls), checks context size and routes to summarization
-    if needed — this only prepares history for the NEXT turn, it never interrupts
-    the current one mid-flight."""
-    messages = state["messages"]
-    if hasattr(messages[-1], "tool_calls") and len(messages[-1].tool_calls) > 0:
+    if getattr(messages[-1], "tool_calls", None):
         return "tools"
-    to_summarize, _kept_raw = _split_by_char_budget(messages, _RAW_WINDOW_CHAR_BUDGET)
-    if to_summarize:
-        return "summarize_conversation"
-    return END
+    older, _recent = _split_by_char_budget(messages, _RAW_WINDOW_CHAR_BUDGET)
+    return "trim_history" if older else END
 
 
 # 5. GRAPH CONSTRUCTION
@@ -954,10 +957,10 @@ graph.add_node("chat_node", chat_node)
 graph.add_node("tools", ToolNode(tools))
 graph.add_node("adaptive_evaluator", adaptive_evaluator_node)
 graph.add_node("force_finalize", force_finalize_node)
-graph.add_node("summarize_conversation", summarize_conversation)
+graph.add_node("trim_history", trim_history)
 
 graph.add_edge(START, "chat_node")
-graph.add_conditional_edges("chat_node", should_summarize)
+graph.add_conditional_edges("chat_node", route_after_answer)
 # Adaptive-loop trigger point: after tools run, either go straight back to
 # chat_node (ordinary single-step case — no unnecessary evaluator), into the
 # adaptive_evaluator when the deterministic trigger fires, or into
@@ -967,9 +970,9 @@ graph.add_conditional_edges("tools", route_after_tools)
 # chat_node, which owns tool selection, generation, and streaming.
 graph.add_edge("adaptive_evaluator", "chat_node")
 # force_finalize's output never contains tool calls (unbound model), so the
-# same should_summarize router is safe to reuse here.
-graph.add_conditional_edges("force_finalize", should_summarize)
-graph.add_edge("summarize_conversation", END)
+# same route_after_answer router is safe to reuse here.
+graph.add_conditional_edges("force_finalize", route_after_answer)
+graph.add_edge("trim_history", END)
 
 chatbot = graph.compile(checkpointer=checkpointer)
 
@@ -1000,7 +1003,11 @@ def replace_last_reply(thread_id: str, user_text: str, heard_text: str) -> bool:
             )
         else:
             update = RemoveMessage(id=answer.id)
-        chatbot.update_state(config, {"messages": [update]}, as_node="summarize_conversation")
+        chatbot.update_state(config, {"messages": [update]}, as_node="trim_history")
+        if heard:
+            memory.archive(thread_id, [update])
+        else:
+            memory.remove_messages(thread_id, [answer.id])
         return True
 
 
@@ -1015,7 +1022,8 @@ def forget_last_turn(thread_id: str, user_text: str) -> bool:
         if last_user < 0 or messages[last_user].content != user_text:
             return False
         removals = [RemoveMessage(id=m.id) for m in messages[last_user:] if m.id]
-        chatbot.update_state(config, {"messages": removals}, as_node="summarize_conversation")
+        chatbot.update_state(config, {"messages": removals}, as_node="trim_history")
+        memory.remove_messages(thread_id, [m.id for m in removals])
         return True
 
 # HELPER FUNCTIONS
@@ -1030,6 +1038,7 @@ def delete_thread_data(thread_id):
     cursor.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
     cursor.execute("DELETE FROM writes WHERE thread_id = ?", (thread_id,))
     conn.commit()
+    memory.delete_thread(thread_id)
 
 def generate_title(text):
     """LLM conversation title, or None if the model call fails / returns
