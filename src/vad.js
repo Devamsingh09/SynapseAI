@@ -124,7 +124,7 @@ export async function createVad({ options, onStart, onConfirmed, onFalseAlarm, o
     const { MicVAD } = await loadLibrary();
     const mic = await MicVAD.new({
       ...options,
-      model: "v5",
+      model: "v6",        // hears more of quiet and short speech than v5, same cost
       baseAssetPath: ASSETS,
       onnxWASMBasePath: ASSETS,
       getStream: async () => stream,

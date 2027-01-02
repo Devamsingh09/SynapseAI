@@ -25,4 +25,4 @@ RUN python voice/download_models.py /app/models
 
 COPY --chown=user . /app
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860", "--timeout-keep-alive", "120", "--limit-concurrency", "100"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860", "--timeout-keep-alive", "120", "--limit-concurrency", "500"]

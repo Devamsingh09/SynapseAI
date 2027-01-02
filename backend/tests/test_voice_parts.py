@@ -187,3 +187,37 @@ def test_config_reads_environment(monkeypatch):
     monkeypatch.setenv("VOICE_OVERLAP_DECISION_MS", "650")
     cfg = load_config()
     assert cfg.smart_turn_threshold == 0.62 and cfg.enable_sensevoice is False and cfg.overlap_decision_ms == 650
+
+
+# ── listening sounds, praise and "go on" never interrupt ─────────────────────
+
+@pytest.mark.parametrize("text", [
+    "very good", "okay nice very good", "that's great", "thank you so much", "go on", "okay continue", "don't stop",
+    "makes sense", "fair enough", "no problem", "bahut accha", "बहुत अच्छा",
+])
+def test_acknowledgements_let_the_reply_go_on(text):
+    assert words.classify_overlap(text, final=False) == "wait"
+    assert words.classify_overlap(text, final=True) == "resume"
+
+
+@pytest.mark.parametrize("text, nothing_else", [
+    ("okay stop", True), ("stop okay now listen", True), ("please stop talking", True), ("thanks that's enough", False),
+    ("okay but what about java", False), ("good question but why", False), ("that is not what i asked", False),
+])
+def test_real_interruptions_still_interrupt(text, nothing_else):
+    assert words.classify_overlap(text, final=True) == "interrupt"
+    assert words.only_stop_words(text) is nothing_else
+
+
+def test_go_on_answers_a_question():
+    assert words.classify_overlap("yes continue", after_question=True, final=True) == "answer"
+    assert words.classify_overlap("hmm", after_question=True, final=True) == "resume"
+
+
+@pytest.mark.parametrize("text", ["that makes sense", "okay that's a good point", "nice explanation", "thank you so much",
+                                  "i love it", "you are right", "yeah please go on", "don't stop"])
+def test_no_interruption_while_the_words_are_still_arriving(text):
+    parts = text.split()
+    for n in range(1, len(parts) + 1):
+        assert words.classify_overlap(" ".join(parts[:n]), final=False) == "wait", parts[:n]
+    assert words.classify_overlap(text, final=True) == "resume"

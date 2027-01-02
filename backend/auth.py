@@ -205,10 +205,11 @@ def mark_verified(user_id: int) -> None:
 
 
 def update_password(user_id: int, new_password: str) -> None:
+    password_hash = hash_password(new_password)   # slow: not while holding the lock
     with _lock:
         _conn.execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",
-            (hash_password(new_password), user_id),
+            (password_hash, user_id),
         )
         _conn.commit()
 

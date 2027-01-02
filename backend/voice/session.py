@@ -320,7 +320,8 @@ class VoiceSession:
             if ov and ov.decision != "interrupt":
                 if ov.decision == "resume":
                     self._schedule_overlap_drop(turn)
-                # undecided: the overlap timer decides
+                else:
+                    self._decide_overlap(turn, final=False)   # or the overlap timer does
             else:
                 self._spawn(self._evaluate_end(turn, turn.version))
 
@@ -349,6 +350,8 @@ class VoiceSession:
         if key is None:
             return
         turn = self.turn
+        if turn is None and self._reply_active() and self._stop_without_vad(utterance, text, part):
+            return
         if turn is None:
             self.orphans[key] = (utterance, text, part, final, self.clock.now())
             return
@@ -363,6 +366,16 @@ class VoiceSession:
         if ov and ov.decision != "interrupt":
             self._decide_overlap(turn, final=False)
 
+    def _stop_without_vad(self, utterance: int, whole: str, part: str) -> bool:
+        """A quiet "stop" can be recognised without the VAD having noticed it."""
+        if not only_stop_words(without_echo(part, self._spoken_recently())):
+            return False
+        self.closed_utterances[utterance] = whole
+        self.utterance_parts[utterance] = self.utterance_parts.get(utterance, 0) + 1
+        self.stats["interruptions"] += 1
+        self._cancel_reply(self.reply, "interrupted")
+        return True
+
     def _spoken_recently(self) -> str:
         r = self.reply
         if not r:
@@ -375,6 +388,8 @@ class VoiceSession:
         if self.turn is not turn or ov is None or ov.decision == "interrupt":
             return
         text = without_echo(turn.text(), self._spoken_recently())
+        # Done talking and the words are final: nothing more to wait for.
+        final = final or (not turn.speaking and turn.is_final())
         verdict = classify_overlap(text, ov.after_question, final=final)
         if verdict in ("interrupt", "answer"):
             self._interrupt_from_overlap(turn, verdict, text)
@@ -431,10 +446,7 @@ class VoiceSession:
             audio = self.buffer.read(turn.start_sample, turn.end_sample)
             if len(audio):
                 began = self.clock.now()
-                try:
-                    probability = await self.run_blocking("turn", self.p.turn_detector.probability, audio)
-                except Exception as exc:
-                    log.warning("Smart Turn failed, using the silence timeout: %s", exc)
+                probability = await self._turn_probability(audio)
                 turn.smart_turn_ms = self.clock.now() - began
         if self._stale(turn, version):
             return
@@ -449,6 +461,22 @@ class VoiceSession:
         if turn.timer:
             turn.timer.cancel()
         turn.timer = self.clock.call_later(wait, lambda: self._spawn(self._commit(turn, version)))
+
+    async def _turn_probability(self, audio: np.ndarray) -> Optional[float]:
+        """None when the model fails or too many others are waiting for it."""
+        task = asyncio.ensure_future(self.run_blocking("turn", self.p.turn_detector.probability, audio))
+        done = asyncio.Event()
+        task.add_done_callback(lambda _: done.set())
+        try:
+            if not await self.clock.wait(done, self.cfg.smart_turn_wait_ms):
+                log.info("[voice] Smart Turn is busy, using the silence timeout")
+                return None
+            return task.result()
+        except Exception as exc:
+            log.warning("Smart Turn failed, using the silence timeout: %s", exc)
+            return None
+        finally:
+            task.cancel()                     # leaves the queue if it hasn't started
 
     async def _commit(self, turn: UserTurn, version: int) -> None:
         if self._stale(turn, version):
@@ -597,7 +625,8 @@ class VoiceSession:
                 for event in self.p.llm.stream(reply.user_text, thread_id, hint, reply.stop):
                     loop.call_soon_threadsafe(queue.put_nowait, event)
             except Exception as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
+                log.warning("[voice] reply %s: %s: %s", reply.id, type(exc).__name__, exc)
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", "Something went wrong. Please try again."))
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, ("_end", None))
 
@@ -632,6 +661,8 @@ class VoiceSession:
         if error:
             log.warning("[voice] reply %s failed: %s", reply.id, error)
             reply.error = error
+            if not reply.sentences:            # say it: the user may not be looking at the screen
+                self._add_sentence(reply, error, rate)
         await self.send({"type": "reply.text_done", "reply_id": reply.id, "text": reply.full_text})
         if not reply.sentences:
             self._finish_reply(reply, error=error or "The assistant didn't return a response.")

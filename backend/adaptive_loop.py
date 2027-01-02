@@ -337,6 +337,7 @@ def _build_evaluator_runnable(groq_api_key: str):
         streaming=False,
         request_timeout=30,
         max_tokens=EVALUATOR_MAX_TOKENS,
+        max_retries=0,          # optional step: when the model is busy, skip it instead of waiting
     )
     try:
         llm = ChatGroq(reasoning_effort="low", **kwargs)

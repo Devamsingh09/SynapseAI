@@ -29,6 +29,17 @@ executor = ThreadPoolExecutor(
     thread_name_prefix="synapse-worker",
 )
 
+# Short jobs get their own threads, so opening a chat, saving a title or what
+# was heard never waits behind answers that are still being generated.
+io_executor = ThreadPoolExecutor(
+    max_workers=int(os.getenv("IO_WORKERS", "24")),
+    thread_name_prefix="synapse-io",
+)
+
+# Password hashing is slow on purpose (~0.3 s of CPU). Two at a time, so a rush
+# of logins doesn't take the whole machine.
+auth_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="synapse-auth")
+
 _active_chat_streams = 0
 _active_chat_lock = asyncio.Lock()
 
@@ -79,14 +90,20 @@ async def io_slot():
 
 
 async def run_in_pool(fn: Callable[..., T], *args, timeout: Optional[int] = None, **kwargs) -> T:
-    """Run a sync callable in the shared thread pool."""
+    """Run a short sync callable in the I/O thread pool."""
     loop = asyncio.get_running_loop()
     bound = partial(fn, *args, **kwargs)
-    coro = loop.run_in_executor(executor, bound)
+    coro = loop.run_in_executor(io_executor, bound)
     if timeout is not None:
         return await asyncio.wait_for(coro, timeout=timeout)
     return await coro
 
 
+async def run_auth(fn: Callable[..., T], *args) -> T:
+    """Run something that hashes a password, without blocking everyone else."""
+    return await asyncio.get_running_loop().run_in_executor(auth_executor, partial(fn, *args))
+
+
 def shutdown_pool() -> None:
-    executor.shutdown(wait=False, cancel_futures=True)
+    for pool in (executor, io_executor, auth_executor):
+        pool.shutdown(wait=False, cancel_futures=True)

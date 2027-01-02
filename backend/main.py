@@ -38,6 +38,7 @@ from concurrency import (
     io_slot,
     executor,
     get_concurrency_stats,
+    run_auth,
     run_in_pool,
     shutdown_pool,
 )
@@ -285,7 +286,7 @@ async def signup(req: SignupRequest):
     blocked until the email is verified (full verify+reset flow, not basic auth)."""
     try:
         async with io_slot():
-            user = await run_in_pool(auth.create_user, req.email, req.password, timeout=IO_TIMEOUT_SEC)
+            user = await run_auth(auth.create_user, req.email, req.password)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -363,7 +364,7 @@ async def verify_otp(req: VerifyOtpRequest, response: Response):
 @app.post("/auth/login")
 async def login(req: LoginRequest, response: Response):
     user = auth.get_user_by_email(req.email)
-    if not user or not auth.verify_password(req.password, user["password_hash"]):
+    if not user or not await run_auth(auth.verify_password, req.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Incorrect email or password.")
     if not user["is_verified"]:
         raise HTTPException(status_code=403, detail="Please verify your email before logging in.")
@@ -399,7 +400,7 @@ async def reset_password(req: ResetPasswordRequest):
     user_id = auth.consume_email_token(req.token, "reset_password")
     if user_id is None:
         raise HTTPException(status_code=400, detail="This reset link is invalid or has expired.")
-    auth.update_password(user_id, req.new_password)
+    await run_auth(auth.update_password, user_id, req.new_password)
     return {"message": "Password updated — you can now log in."}
 
 

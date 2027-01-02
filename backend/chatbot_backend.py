@@ -9,10 +9,13 @@ from langgraph.prebuilt import ToolNode
 from langgraph.config import get_stream_writer
 from dotenv import load_dotenv
 import json
+import math
 import os
+import random
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime
 import pytz
@@ -46,6 +49,7 @@ from adaptive_loop import (
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_BACKEND_DIR, ".env"), override=True)
 
+import groq
 from langchain_groq import ChatGroq
 
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
@@ -66,6 +70,9 @@ ADAPTIVE_LOOP_RECURSION_LIMIT = 30
 
 
 def _make_groq(model: str, streaming: bool = True, timeout: int = 120, max_tokens: int = 1024) -> ChatGroq:
+    # No retries inside the client: they wait silently and can't be stopped.
+    # Chat calls are retried by _with_retries; the history summary just runs
+    # after the next turn instead.
     return ChatGroq(
         model=model,
         temperature=0,
@@ -73,6 +80,7 @@ def _make_groq(model: str, streaming: bool = True, timeout: int = 120, max_token
         streaming=streaming,
         request_timeout=timeout,
         max_tokens=max_tokens,
+        max_retries=0,
     )
 
 
@@ -411,11 +419,74 @@ def iter_chat_stream(
             # buffered when piped/redirected — without it, error diagnostics
             # for the whole turn (adaptive loop included) can sit unwritten.
             print(f"[chat_stream error] thread={thread_id}: {type(exc).__name__}: {exc}", flush=True)
-            yield ("error", "Something went wrong on my end. Please try again in a moment.")
+            yield ("error", _error_message(exc))
         finally:
             with _active_stop_guard:
                 if _active_stop_events.get(thread_id) is stop_event:
                     del _active_stop_events[thread_id]
+
+
+# ── Model busy (rate limits) ─────────────────────────────────────────────────
+# The model provider limits requests and tokens per minute and per day for the
+# whole site. A short wait is sat out (the user sees a "busy" step and can press
+# Stop); a long one is explained instead of leaving the user hanging.
+BUSY_MAX_WAIT_SEC = float(os.getenv("BUSY_MAX_WAIT_SEC", "40"))
+BUSY_MAX_WAIT_VOICE_SEC = float(os.getenv("BUSY_MAX_WAIT_VOICE_SEC", "12"))
+_CONNECTION_RETRY_DELAYS_SEC = (0.5, 1.5)
+
+
+def _retry_after_sec(exc: groq.RateLimitError) -> Optional[float]:
+    try:
+        return max(0.0, float(exc.response.headers.get("retry-after")))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _error_message(exc: Exception) -> str:
+    if not isinstance(exc, groq.RateLimitError):
+        return "Something went wrong on my end. Please try again in a moment."
+    wait = _retry_after_sec(exc)
+    if wait is not None and wait > 90:
+        minutes = math.ceil(wait / 60)
+        when = f"about {minutes} minutes" if minutes < 90 else f"about {round(minutes / 60)} hours"
+        return f"Synapse AI has reached its usage limit for now. Please try again in {when}."
+    return "A lot of people are using Synapse AI right now. Please try again in about a minute."
+
+
+def _with_retries(call, writer, should_stop=None, max_wait: float = BUSY_MAX_WAIT_SEC):
+    """Run call(writer), trying again when the model is busy or unreachable,
+    unless part of the answer was already shown. Returns None if stopped."""
+    deadline = time.monotonic() + max_wait
+    shown = False
+    connection_errors = 0
+
+    def tracking(event):
+        nonlocal shown
+        shown = shown or "token" in event
+        writer(event)
+
+    while True:
+        try:
+            return call(tracking if writer else None)
+        except groq.RateLimitError as exc:
+            # Spread out, so everyone who was turned away doesn't return at once.
+            delay = (_retry_after_sec(exc) or 1.0) + random.uniform(0.1, 1.5)
+            if shown or time.monotonic() + delay > deadline:
+                raise
+            if writer:
+                writer({"status": "busy"})
+        except groq.APITimeoutError:
+            raise
+        except (groq.APIConnectionError, groq.InternalServerError):
+            if shown or connection_errors >= len(_CONNECTION_RETRY_DELAYS_SEC):
+                raise
+            delay = _CONNECTION_RETRY_DELAYS_SEC[connection_errors]
+            connection_errors += 1
+        until = time.monotonic() + delay
+        while time.monotonic() < until:
+            if should_stop and should_stop():
+                return None
+            time.sleep(0.1)
 
 
 def _is_groq_tool_failure(exc: Exception) -> bool:
@@ -595,7 +666,7 @@ def _invoke_bound_llm(bound_llm, messages, writer, should_stop=None) -> AIMessag
     return response
 
 
-def _run_chat_llm(messages, writer, should_stop=None) -> AIMessage:
+def _run_chat_llm(messages, writer, should_stop=None, max_wait: float = BUSY_MAX_WAIT_SEC) -> AIMessage:
     """
     Run chat with tools. Invoke-first for reliable tool JSON on Groq Llama.
     Streaming is fallback only — avoids narrating XML tool calls as the answer.
@@ -614,13 +685,20 @@ def _run_chat_llm(messages, writer, should_stop=None) -> AIMessage:
             if should_stop and should_stop():  # e.g. stopped during a failed first attempt
                 return AIMessage(content="")
             try:
-                return runner(bound, messages, writer, should_stop=should_stop)
+                result = _with_retries(
+                    lambda w: runner(bound, messages, w, should_stop=should_stop), writer, should_stop, max_wait)
+                return AIMessage(content="") if result is None else result
             except Exception as exc:
                 last_error = exc
                 if not _is_groq_tool_failure(exc):
                     raise
 
     raise last_error or RuntimeError("Chat model failed without a specific error.")
+
+
+def _busy_wait(voice_mode: bool) -> dict:
+    """Silence on a voice call feels longer, so voice gives up sooner."""
+    return {"max_wait": BUSY_MAX_WAIT_VOICE_SEC} if voice_mode else {}
 
 
 def chat_node(state: ChatState, config: RunnableConfig):
@@ -651,7 +729,7 @@ def chat_node(state: ChatState, config: RunnableConfig):
         # A second (or later) pass informed by the evaluator — let the UI
         # show "refining" instead of the generic typing indicator.
         writer({"status": "refining"})
-    gathered = _run_chat_llm(messages, writer, should_stop=lambda: _stop_requested(config))
+    gathered = _run_chat_llm(messages, writer, should_stop=lambda: _stop_requested(config), **_busy_wait(voice_mode))
     if _stop_requested(config) and not extract_ai_text(gathered.content).strip():
         return {"messages": []}  # stopped before any answer text: save nothing
     return {"messages": [gathered]}
@@ -720,7 +798,12 @@ def force_finalize_node(state: ChatState, config: RunnableConfig):
 
     # `llm` (unlike `llm_with_tools`) has no tools bound — it physically
     # cannot emit a tool call, guaranteeing this node terminates the loop.
-    gathered = _stream_bound_llm(llm, full_messages, writer, should_stop=lambda: _stop_requested(config))
+    def stopped():
+        return _stop_requested(config)
+
+    gathered = _with_retries(
+        lambda w: _stream_bound_llm(llm, full_messages, w, should_stop=stopped),
+        writer, stopped, **_busy_wait(voice_mode)) or AIMessage(content="")
     if _stop_requested(config) and not extract_ai_text(gathered.content).strip():
         return {"adaptive_feedback": ""}
     return {"messages": [gathered], "adaptive_feedback": ""}

@@ -535,7 +535,7 @@ async def test_backchannel_resumes_the_reply():
     h = Harness()
     await h.start()
     reply_id = await h.ask("what is python", LONG)
-    await h.say("hmm")
+    await h.say("hmm", final=False)                    # more words may still come
     assert h.states()[-1] == "overlap"
     await h.clock.advance(300)                         # 700 ms after the speech started
     assert h.of("overlap.resume") and not h.of("cancel")
@@ -709,9 +709,7 @@ async def test_short_backchannel_that_ends_before_the_decision_still_resumes():
     await h.start()
     reply_id = await h.ask("what is python", LONG)
     await h.say("hmm", speech_ms=200)                  # over before the 700 ms decision
-    await h.clock.advance(400)
-    assert not h.of("overlap.resume")                  # no early end-of-turn while undecided
-    await h.clock.advance(100)                         # 700 ms after the speech started
+    await h.clock.advance(0)                           # the words are final, so it goes on at once
     assert [e["reply_id"] for e in h.of("overlap.resume")] == [reply_id]
     assert not h.of("cancel") and h.states()[-1] == "speaking"
     await h.clock.advance(1100)
@@ -719,3 +717,62 @@ async def test_short_backchannel_that_ends_before_the_decision_still_resumes():
     assert len(h.of("overlap.resume")) == 1 and len(h.llm.calls) == 1
     await h.play_out(reply_id)
     assert h.of("reply.end")[-1]["interrupted"] is False
+
+
+async def test_busy_turn_detector_falls_back_to_the_silence_timeout():
+    h = Harness(turn=FakeTurn([0.9], delay=0.6), threaded=("llm", "emotion", "turn"))
+    await h.start()
+    await h.say("what is python")
+    await h.clock.advance(1150)                     # given up at 900 ms, still waiting for 1200 ms of silence
+    assert not h.of("turn")
+    await h.clock.advance(100)
+    await until(lambda: h.of("turn"))
+    assert h.of("turn")[0]["text"] == "what is python" and len(h.of("turn")) == 1
+
+
+async def test_finished_acknowledgement_resumes_without_waiting():
+    h = Harness()
+    await h.start()
+    reply_id = await h.ask("what is python", LONG)
+    await h.say("very good", speech_ms=300)
+    await h.clock.advance(0)
+    assert [e["reply_id"] for e in h.of("overlap.resume")] == [reply_id] and not h.of("cancel")
+
+
+async def test_a_failed_reply_is_spoken():
+    h = Harness()
+
+    def failing(text, thread_id, hint, stop):
+        yield ("error", "Please try again in about a minute.")
+    h.llm.stream = failing
+    await h.start()
+    await h.say("what is python")
+    await h.clock.advance(0)
+    await until(lambda: h.of("reply.audio_done"), "spoken error")
+    assert h.audio[0]["text"] == "Please try again in about a minute."
+    await h.play_out(h.audio[0]["reply_id"])
+    assert h.of("reply.end")[-1]["error"] == "Please try again in about a minute."
+
+
+async def test_stop_works_even_when_the_vad_missed_it():
+    h = Harness()
+    await h.start()
+    reply_id = await h.ask("what is python", LONG)
+    await h.stt(50, "okay")                            # no VAD start: nothing happens
+    assert not h.of("cancel")
+    await h.stt(51, "stop")
+    assert [e["reply_id"] for e in h.of("cancel")] == [reply_id]
+    await h.stt(51, "stop")                            # the recognizer repeats its result
+    await h.clock.advance(2000)
+    await h.say("tell me a joke")
+    await h.clock.advance(0)
+    await until(lambda: len(h.of("turn")) == 2)
+    assert h.of("turn")[-1]["text"] == "tell me a joke"
+
+
+async def test_the_assistants_own_stop_is_not_an_interruption():
+    h = Harness()
+    await h.start()
+    await h.ask("how do I end a loop", ["Use break to stop the loop early. ", "Then it ends."])
+    await h.stt(50, "stop")
+    assert not h.of("cancel")

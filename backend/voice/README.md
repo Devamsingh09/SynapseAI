@@ -58,20 +58,20 @@ On the browser side, `src/voiceServer.js` handles the socket and playback. `src/
 
 ## Interruptions
 
-When the user starts speaking during a reply, playback pauses at once, and the server decides within 700 ms what to do:
+When the user starts speaking during a reply, playback drops to 12% volume at once (browser voices, which can't be turned down, stop instead), and the server decides within 700 ms what to do:
 
 | What the user said | What happens |
 |---|---|
-| A stop word: "stop", "wait", "ruko", "bas", "रुको"… | The reply stops |
+| A stop word: "stop", "wait", "listen", "ruko", "bas", "रुको"… | The reply stops |
 | Two or more meaningful words | The reply stops and the new question is answered |
-| A backchannel: "hmm", "okay", "haan", "acha"… | Playback resumes |
-| No words within 700 ms (a cough, noise) | Playback resumes |
+| A backchannel: "hmm", "okay", "very good", "thank you", "go on", "haan", "bahut accha"… | The reply goes on at full volume |
+| No words within 700 ms (a cough, noise) | The reply goes on at full volume |
 | "yes" or "okay" within 4 s of the assistant asking a question | Treated as the answer |
 | The assistant's own words picked up by the microphone | Ignored |
 
 When a reply is cut off, the chat history keeps only the part the user actually heard, marked `[interrupted]`, so the agent knows what the user missed. The browser works out what was heard from edge-tts word timings. If it doesn't report within 800 ms, the server estimates it. If nothing was heard, the reply is removed.
 
-Extra words can be added without code changes. Set `VOICE_WORDS_FILE` to a JSON file such as `{"stop": ["hold on"], "backchannel": ["theek"], "answer": ["sure"]}`.
+Extra words can be added without code changes. Set `VOICE_WORDS_FILE` to a JSON file such as `{"stop_words": {"en": ["hold on"]}, "backchannels": {"hi": ["theek"]}, "answers": {"en": ["sure"]}}`.
 
 ## Tone
 

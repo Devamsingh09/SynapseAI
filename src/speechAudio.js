@@ -14,6 +14,7 @@ const SENTENCE_PAUSE_SEC = 0.28;
 const CLAUSE_PAUSE_SEC = 0.12;
 const RESUME_REWIND_SEC = 0.25;   // after a pause, repeat the last moment
 const FADE_SEC = 0.02;
+const DUCKED_LEVEL = 0.12;        // volume while the user is talking
 
 let context = null;
 
@@ -129,6 +130,7 @@ export function playSpeech(buffer) {
   const ctx = audioContext();
   let source = null;
   let gain = null;
+  let level = 1;
   let offset = 0;
   let startedAt = 0;
   let furthest = 0;             // seconds actually heard, ignoring the rewind after a pause
@@ -142,6 +144,7 @@ export function playSpeech(buffer) {
     if (source || finished) return;
     source = ctx.createBufferSource();
     gain = ctx.createGain();
+    gain.gain.value = level;
     source.buffer = buffer;
     source.connect(gain).connect(ctx.destination);
     source.onended = () => { furthest = buffer.duration; finish(); };
@@ -159,9 +162,16 @@ export function playSpeech(buffer) {
     source = null;
   }
 
+  // Quiet but still going, so an "okay" from the user doesn't break the flow.
+  function duck(on) {
+    level = on ? DUCKED_LEVEL : 1;
+    gain?.gain.setTargetAtTime(level, ctx.currentTime, on ? FADE_SEC : FADE_SEC * 3);
+  }
+
   play();
   return {
     play,
+    duck,
     pause,
     stop() { pause(); finish(); },
     get paused() { return !source; },

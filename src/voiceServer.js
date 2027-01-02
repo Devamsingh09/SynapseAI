@@ -117,7 +117,8 @@ export async function startServerVoice({
 
   let reply = null;              // { id, clips: Map(seq → clip), next, current, heard: [], lastSeq }
   const cancelled = new Set();
-  let held = false;              // paused because the user is talking
+  let held = false;              // the user is talking: quiet (or waiting to start)
+  let ducking = false;           // held while a clip was playing: it goes on, quietly
   let holdTimer = null;
   let releaseWaiters = [];
 
@@ -256,7 +257,7 @@ export async function startServerVoice({
         cancelReply(msg.reply_id);
         break;
       case "reply.end":
-        if (reply?.id === msg.reply_id && !msg.interrupted) reply = null;
+        if (reply?.id === msg.reply_id && !msg.interrupted) { reply = null; release(); }
         onEvent?.(msg.type, msg);
         refresh();
         break;
@@ -308,16 +309,22 @@ export async function startServerVoice({
     pump();
   }
 
+  // While the user talks, only a reply they are already hearing goes on, and
+  // only with audio that can be turned down.
+  function canPlay(clip) {
+    return !held || (ducking && clip.kind === "audio");
+  }
+
   async function pump() {
     const r = reply;
-    if (!r || r.current || held) return;
+    if (!r || r.current) return;
     const clip = r.clips.get(r.next);
-    if (!clip) return;
+    if (!clip || !canPlay(clip)) return;
     const current = { clip, player: null, controller: null, spokenChars: 0, stopped: false, replay: false };
     r.current = current;
     if (clip.ready) await clip.ready;
     if (reply !== r || r.current !== current) return;
-    if (held) { r.current = null; return; }          // pump() runs again on release
+    if (!canPlay(clip)) { r.current = null; return; }          // pump() runs again on release
     send({ type: "playback", event: "started", reply_id: r.id, seq: clip.seq });
     const finished = await playClip(current);
     if (reply !== r || !finished) return;
@@ -333,17 +340,20 @@ export async function startServerVoice({
     const { clip } = current;
     if (clip.kind === "audio" && clip.decoded) {
       current.player = playSpeech(clip.decoded.buffer);
+      if (held) current.player.duck(true);
       await current.player.done;
       return !current.stopped;
     }
-    // Browser voices can't be paused: stop, then say the sentence again.
+    // Browser voices can't be paused or turned down: stop, then go on from the
+    // word that was cut off (voices that don't report words start over).
     for (;;) {
+      const from = clip.text.lastIndexOf(" ", Math.max(0, current.spokenChars - 1)) + 1;
       current.controller = new AbortController();
       current.replay = false;
       try {
-        await speakBrowser(clip.text, {
+        await speakBrowser(clip.text.slice(from), {
           signal: current.controller.signal,
-          onBoundary: (index) => { current.spokenChars = index; },
+          onBoundary: (index) => { current.spokenChars = from + index; },
         });
       } catch (e) {
         console.warn("Browser voice:", e);
@@ -355,11 +365,14 @@ export async function startServerVoice({
     }
   }
 
+  // The user started talking. The reply drops to a whisper at once; the server
+  // then decides whether it stops (cancel) or comes back up (overlap.resume).
   function hold() {
     if (held || !reply) return;
     held = true;
     const c = reply.current;
-    if (c?.player) c.player.pause();
+    ducking = !!c?.player;
+    if (ducking) c.player.duck(true);
     else if (c?.controller) { c.replay = true; c.controller.abort(); }
     clearTimeout(holdTimer);
     holdTimer = setTimeout(release, HOLD_SAFETY_MS);
@@ -370,7 +383,8 @@ export async function startServerVoice({
     clearTimeout(holdTimer);
     if (!held) return;
     held = false;
-    reply?.current?.player?.play();
+    ducking = false;
+    reply?.current?.player?.duck(false);
     releaseWaiters.forEach((resolve) => resolve());
     releaseWaiters = [];
     refresh();
@@ -408,6 +422,7 @@ export async function startServerVoice({
     const r = reply;
     reply = null;
     held = false;
+    ducking = false;
     clearTimeout(holdTimer);
     const c = r?.current;
     if (c) {

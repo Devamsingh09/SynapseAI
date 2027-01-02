@@ -50,7 +50,7 @@ def _history(g, thread_id):
 
 
 def _answer(monkeypatch, text, seen=None):
-    def fake_llm(messages, writer, should_stop=None):
+    def fake_llm(messages, writer, should_stop=None, **_):
         if seen is not None:
             seen.append(messages)
         return AIMessage(content=text)
@@ -100,7 +100,7 @@ def test_tool_results_are_kept(graph, monkeypatch):
     tid = str(uuid.uuid4())
     calls = {"n": 0}
 
-    def fake_llm(messages, writer, should_stop=None):
+    def fake_llm(messages, writer, should_stop=None, **_):
         calls["n"] += 1
         if calls["n"] == 1:
             return AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"query": "x"}, "id": "call_1"}])
@@ -141,7 +141,7 @@ def test_voice_stop_keeps_the_partial_answer_for_replace(graph, monkeypatch):
     tid = str(uuid.uuid4())
     stop = threading.Event()
 
-    def fake_llm(messages, writer, should_stop=None):
+    def fake_llm(messages, writer, should_stop=None, **_):
         stop.set()
         return AIMessage(content="Partial answer that was cut")
 

@@ -14,7 +14,7 @@ const ort = path.join(root, "node_modules", "onnxruntime-web", "dist");
 const files = [
   path.join(vad, "dist", "bundle.min.js"),
   path.join(vad, "dist", "vad.worklet.bundle.min.js"),
-  path.join(vad, "dist", "silero_vad_v5.onnx"),
+  path.join(vad, "dist", "silero_vad_v6.onnx"),
   path.join(ort, "ort.wasm.min.js"),
   path.join(ort, "ort-wasm-simd-threaded.mjs"),
   path.join(ort, "ort-wasm-simd-threaded.wasm"),

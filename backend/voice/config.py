@@ -29,6 +29,7 @@ class VoiceConfig:
     smart_turn_max_sec: float = 8.0
     incomplete_silence_ms: int = 2000       # commit anyway after this much silence
     fallback_silence_ms: int = 1200         # used when Smart Turn is unavailable
+    smart_turn_wait_ms: int = 900           # busy server: stop waiting for the model, use the silence timeout
     final_text_wait_ms: int = 300           # wait for the recognizer's final text
     orphan_text_ms: int = 1500              # text heard just before speech was detected
 
@@ -62,6 +63,7 @@ class VoiceConfig:
     # Models (downloaded into the image at build time)
     models_dir: str = DEFAULT_MODELS_DIR        # backend/models; /app/models in the Docker image
     model_threads: int = 1
+    turn_workers: int = 2                   # end-of-turn checks running at the same time
     enable_smart_turn: bool = True
     enable_sensevoice: bool = True          # ~300 MB of memory; set VOICE_ENABLE_SENSEVOICE=false to skip
     words_file: str = ""                    # optional JSON with extra stop words / backchannels / answers

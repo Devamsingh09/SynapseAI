@@ -13,6 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from concurrency import io_executor
+
 from . import words
 from .config import VoiceConfig
 from .providers import Providers, SpeechAudio
@@ -57,10 +59,10 @@ class VoiceRuntime:
     def __init__(self, config: VoiceConfig, shared_executor):
         self.config = config
         self.executors = {
-            "turn": ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-turn"),
+            "turn": ThreadPoolExecutor(max_workers=max(1, config.turn_workers), thread_name_prefix="voice-turn"),
             "emotion": ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-emotion"),
             "llm": shared_executor,
-            "io": shared_executor,
+            "io": io_executor,
         }
         self.turn_detector = None
         self.emotion = None

@@ -147,6 +147,25 @@ export function isInterruption(heard, spoken) {
   return words.length > 1 || INTERRUPT_WORDS.has(words[0]);
 }
 
+// "Okay", "very good", "go on"…: the user is listening, not interrupting. A
+// short version of backend/voice/words.py, for when the voice server is away.
+const BACKCHANNEL = new Set((
+  "hmm hm mm mhm okay ok right yeah yes yep sure cool nice great good perfect awesome amazing excellent wonderful " +
+  "interesting exactly correct true absolutely fine alright wow oh ah thanks thank you very so much that thats its is " +
+  "i see understand understood got it makes sense go on ahead continue carry keep going job well done of course really " +
+  "haan ji accha acha achha theek thik hai sahi badhiya bahut shukriya dhanyavaad samajh gaya gayi aage bolo"
+).split(" "));
+const NOT_ALONE = new Set("that thats its is i it of on you so very much".split(" "));
+
+export function isBackchannel(text) {
+  const words = wordsOf(text);
+  return words.length > 0 && words.every(w => BACKCHANNEL.has(w)) && !words.every(w => NOT_ALONE.has(w));
+}
+
+function askedQuestion() {
+  return /\?["'”’)\s]*$/.test(spokenRecently[spokenRecently.length - 1] || "");
+}
+
 function loadPreferredVoice() {
   if (!window.speechSynthesis) return;
   const voices = window.speechSynthesis.getVoices();
@@ -601,6 +620,7 @@ export function createVoiceSession({
       refresh();
       return;
     }
+    if (playback && isBackchannel(carriedText) && !askedQuestion()) carriedText = "";   // just listening
     if (!carriedText) release();
     else if (wordsOf(carriedText).length > SHORT_UTTERANCE_WORDS) submit(carriedText);
     else {

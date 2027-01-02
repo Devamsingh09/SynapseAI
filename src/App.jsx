@@ -41,6 +41,7 @@ const STEP_LABELS = {
   evaluating:  { live: "Checking the results…", done: "Checked the results" },
   refining:    { live: "Refining the answer…",  done: "Refined the answer" },
   finalizing:  { live: "Finalizing…",           done: "Finalized" },
+  busy:        { live: "Lots of people are asking right now. Waiting for a turn…", done: "Waited for a turn" },
 };
 
 const ERROR_PREFIX = "⚠️ **Error:** ";
@@ -54,12 +55,20 @@ const api = {
   getThreads:   ()    => fetch(`${BASE}/threads`, { credentials: "include" }).then(r => r.json())
     .then(d => ({ threads: d.threads || [], titles: d.titles || {} })),
 
-  getHistory:   (tid) => fetch(`${BASE}/thread/${tid}/history`, { credentials: "include" })
-    .then(r => r.ok ? r.json() : { messages: [], title: "New Conversation" })
-    .then(data => ({
-      ...data,
-      messages: data.messages || []
-    })),
+  // Rejects when the chat can't be loaded, so a busy server never looks like
+  // an empty conversation. Busy answers (5xx) are tried again first.
+  async getHistory(tid) {
+    for (let attempt = 0; ; attempt++) {
+      let res = null;
+      try { res = await fetch(`${BASE}/thread/${tid}/history`, { credentials: "include" }); } catch { /* retried */ }
+      if (res?.ok) {
+        const data = await res.json();
+        return { ...data, messages: data.messages || [] };
+      }
+      if ((res && res.status < 500) || attempt >= 3) throw new Error(`History failed (${res?.status || "network"})`);
+      await new Promise(r => setTimeout(r, 500 * 2 ** attempt + Math.random() * 400));
+    }
+  },
 
   deleteThread: (tid) => fetch(`${BASE}/thread/${tid}`, { method: "DELETE", credentials: "include" }),
   stopChat:     (tid, signal) => fetch(`${BASE}/chat/stop`, {
@@ -151,6 +160,15 @@ const HEALTH_LABELS = {
   degraded: "Service issue",
   down: "Unavailable",
 };
+
+// A chat's stored history, plus messages sent while it was still loading.
+// The stored copy may already include those, so the overlap is dropped.
+function mergeHistory(stored, local) {
+  if (!local.length) return stored;
+  const first = local[0];
+  const i = stored.map(m => m.role === first.role && m.content === first.content).lastIndexOf(true);
+  return [...(i >= 0 && stored.length - i <= local.length ? stored.slice(0, i) : stored), ...local];
+}
 
 function useMediaQuery(query) {
   const get = () => typeof window !== "undefined" && window.matchMedia?.(query).matches;
@@ -1090,6 +1108,8 @@ function ChatApp() {
   const titlesRef = useRef(titles);
   titlesRef.current = titles;
   const [streaming,   setStreaming]   = useState(false);
+  const [streamTid,   setStreamTid]   = useState(null);         // the chat being answered
+  const [openStatus,  setOpenStatus]  = useState({});           // tid → "loading" | "error" (its history)
   const [streamMsg,   setStreamMsg]   = useState("");
   const [activity,    setActivity]    = useState(null);         // live agent steps
   const [input,       setInput]       = useState("");
@@ -1132,6 +1152,13 @@ function ChatApp() {
   const [threadMessages, setThreadMessages] = useState({});
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const historyRequested = useRef(new Set());   // chats whose history is loaded or on its way
+
+  // Updates one chat, whether or not it is the one on screen.
+  const updateMessages = useCallback((tid, update) => {
+    setThreadMessages(p => ({ ...p, [tid]: update(p[tid] || []) }));
+    if (tid === threadIdRef.current) setMessages(update);
+  }, []);
 
   const streamRef = useRef("");
   const scrollerRef = useRef(null);
@@ -1167,19 +1194,7 @@ function ChatApp() {
           // Stored titles show immediately; history fills in the rest.
           setTitles(p => ({ ...p, ...stored }));
           setHistoryStatus("ready");
-          ids.forEach(tid =>
-            api.getHistory(tid).then(h => {
-              if (cancelled) return;
-              // Don't replace a real title (stored, or renamed meanwhile).
-              setTitles(p => (p[tid] && p[tid] !== "New Conversation")
-                ? p
-                : { ...p, [tid]: h.title || "New Conversation" });
-              setThreadMessages(p => {
-                if (p[tid]) return p;
-                return { ...p, [tid]: h.messages || [] };
-              });
-            }).catch(() => { /* history optional on startup */ })
-          );
+          // Each chat's messages are loaded when it is opened (openHistory).
         })
         .catch(() => {
           if (cancelled) return;
@@ -1340,21 +1355,39 @@ function ChatApp() {
 
   const stopReading = useCallback(() => { stopReadAloud(); setReadingIdx(null); }, []);
 
+  // Loads a chat's messages the first time it is opened.
+  const openHistory = useCallback((tid) => {
+    if (historyRequested.current.has(tid)) return;
+    historyRequested.current.add(tid);
+    setOpenStatus(p => ({ ...p, [tid]: "loading" }));
+    api.getHistory(tid).then(h => {
+      // Don't replace a real title (stored, or renamed meanwhile).
+      setTitles(p => (p[tid] && p[tid] !== "New Conversation") ? p : { ...p, [tid]: h.title || "New Conversation" });
+      updateMessages(tid, local => mergeHistory(h.messages, local));
+      setOpenStatus(p => { const n = { ...p }; delete n[tid]; return n; });
+    }).catch(() => {
+      historyRequested.current.delete(tid);
+      setOpenStatus(p => ({ ...p, [tid]: "error" }));
+    });
+  }, [updateMessages]);
+
   const loadThread = useCallback((tid) => {
-    // Never re-fetch from backend when switching threads — use the local
-    // threadMessages copy, which has the full history.
+    // Fetched once: after that the local copy is used, which has the full
+    // history even when the backend has shortened its own.
     setView("assistant");
     if (tid === threadId) return;
+    openHistory(tid);
     stopReading();
     followRef.current = true;
     setJump(false);
     setThreadId(tid);
     setMessages(threadMessages[tid] || []);
-  }, [threadId, threadMessages, stopReading, setJump]);
+  }, [threadId, threadMessages, stopReading, setJump, openHistory]);
 
   const newThread = useCallback(async () => {
     stopReading();
     const tid = await api.newThread();
+    historyRequested.current.add(tid);          // nothing to load
     setThreadId(tid);
     setMessages([]);
     setView("assistant");
@@ -1438,11 +1471,11 @@ function ChatApp() {
     // Append the user message both to display state AND the local thread store
     const displayText = text.trim() || `Sent ${currentAttachment?.filename}`;
     const userMsg = { role: "user", content: displayText, attachmentName: currentAttachment?.filename };
-    setMessages(p => {
-      const updated = [...p, userMsg];
-      setThreadMessages(prev => ({ ...prev, [threadId]: updated }));
-      return updated;
-    });
+    // The user may open another chat while this one is being answered, so
+    // everything below goes to this chat, not to the one on screen.
+    const append = (msg) => updateMessages(threadId, list => [...list, msg]);
+    if (!threads.includes(threadId)) historyRequested.current.add(threadId);   // brand new: nothing to load
+    append(userMsg);
 
     // The model sees the extracted file content too; the chat bubble above stays clean.
     const modelText = currentAttachment
@@ -1466,7 +1499,7 @@ function ChatApp() {
     const closeStep = (now) => { const last = act.steps[act.steps.length - 1]; if (last && !last.end) last.end = now; };
     publishActivity();
 
-    setStreaming(true); streamRef.current = ""; setStreamMsg("");
+    setStreaming(true); setStreamTid(threadId); streamRef.current = ""; setStreamMsg("");
 
     let spokenUpTo = 0;
     const ttsBufferRef = { current: "" };
@@ -1524,12 +1557,7 @@ function ChatApp() {
       // An empty answer is a recoverable error, not a blank bubble.
       if (!full) throw new Error("The assistant didn't return a response.");
 
-      const assistantMsg = { role: "assistant", content: full, activity: finishActivity() };
-      setMessages(p => {
-        const updated = [...p, assistantMsg];
-        setThreadMessages(prev => ({ ...prev, [threadId]: updated }));
-        return updated;
-      });
+      append({ role: "assistant", content: full, activity: finishActivity() });
       say("Response complete.");
     } catch (err) {
       if (err.name === "AbortError") {
@@ -1537,29 +1565,19 @@ function ChatApp() {
         // as the backend does too.
         const partial = streamRef.current;
         if (partial.trim()) {
-          const stopped = { role: "assistant", content: partial, activity: finishActivity() };
-          setMessages(p => {
-            const updated = [...p, stopped];
-            setThreadMessages(prev => ({ ...prev, [threadId]: updated }));
-            return updated;
-          });
+          append({ role: "assistant", content: partial, activity: finishActivity() });
         }
         say("Generation stopped.");
         return;
       }
       // Keep the user's input: put the text — and attachment — back in the
       // composer so retrying is one click on Send.
-      const restored = !fromVoice;
+      const restored = !fromVoice && threadIdRef.current === threadId;
       if (restored) {
         setInput(cur => cur || text);
         if (currentAttachment) setAttachment(a => a || currentAttachment);
       }
-      const errMsg = { role: "assistant", content: `${ERROR_PREFIX}${err.message}`, restored };
-      setMessages(p => {
-        const updated = [...p, errMsg];
-        setThreadMessages(prev => ({ ...prev, [threadId]: updated }));
-        return updated;
-      });
+      append({ role: "assistant", content: `${ERROR_PREFIX}${err.message}`, restored });
       say("The response failed.");
       if (fromVoice) voiceRef.current?.enqueueSpeech("Sorry, something went wrong.");
     } finally {
@@ -1573,7 +1591,7 @@ function ChatApp() {
         requestAnimationFrame(() => inputElRef.current?.focus());
       }
     }
-  }, [streaming, messages, threadId, threads, attachment, say, stopReading]);
+  }, [streaming, messages, threadId, threads, attachment, say, stopReading, updateMessages]);
 
   sendRef.current = send;
 
@@ -1581,17 +1599,7 @@ function ChatApp() {
   // and thread, and sends what to show. Read through refs: registered once.
   const serverReplyRef = useRef(null);   // { id, tid, act, frame }
   serverEventRef.current = (type, data) => {
-    const appendTo = (tid, msg) => {
-      if (tid === threadIdRef.current) {
-        setMessages(p => {
-          const updated = [...p, msg];
-          setThreadMessages(prev => ({ ...prev, [tid]: updated }));
-          return updated;
-        });
-      } else {
-        setThreadMessages(prev => ({ ...prev, [tid]: [...(prev[tid] || []), msg] }));
-      }
-    };
+    const appendTo = (tid, msg) => updateMessages(tid, list => [...list, msg]);
     const publish = (act) => setActivity({ ...act, steps: act.steps.map(s => ({ ...s })) });
     const closeStep = (act, now) => { const last = act.steps[act.steps.length - 1]; if (last && !last.end) last.end = now; };
     const reply = serverReplyRef.current;
@@ -1599,6 +1607,7 @@ function ChatApp() {
     if (type === "turn") {
       const tid = data.thread_id || threadIdRef.current;
       const text = data.text || "";
+      if (!threads.includes(tid)) historyRequested.current.add(tid);   // brand new: nothing to load
       setThreads(p => (p.includes(tid) ? p : [...p, tid]));
       if (tid === threadIdRef.current && !messagesRef.current.some(m => m.role === "user")) {
         api.getSummary(text, tid)
@@ -1614,11 +1623,7 @@ function ChatApp() {
           return i < 0 ? [...list, { role: "user", content: text }]
             : [...list.slice(0, i), { ...list[i], content: text }, ...list.slice(i + 1)];
         };
-        if (tid === threadIdRef.current) {
-          setMessages(p => { const updated = merge(p); setThreadMessages(prev => ({ ...prev, [tid]: updated })); return updated; });
-        } else {
-          setThreadMessages(prev => ({ ...prev, [tid]: merge(prev[tid] || []) }));
-        }
+        updateMessages(tid, merge);
         return;
       }
       appendTo(tid, { role: "user", content: text });
@@ -1628,6 +1633,7 @@ function ChatApp() {
       streamRef.current = "";
       setStreamMsg("");
       setStreaming(true);
+      setStreamTid(serverReplyRef.current.tid);
       publish(act);
     } else if (type === "reply.delta" && reply?.id === data.reply_id) {
       if (!reply.act.writing) { reply.act.writing = true; closeStep(reply.act, Date.now()); publish(reply.act); }
@@ -1780,7 +1786,9 @@ function ChatApp() {
   const showTools = view === "tools";
   const showFeedback = view === "feedback";
   const inChat = view === "assistant";
-  const showEmpty = inChat && messages.length === 0 && !streaming;
+  const streamingHere = streaming && streamTid === threadId;
+  const historyState = openStatus[threadId];       // undefined once loaded
+  const showEmpty = inChat && messages.length === 0 && !streamingHere && !historyState;
   const rail = collapsed && !isMobile;
 
   const recentCards = useMemo(() => (
@@ -1892,9 +1900,18 @@ function ChatApp() {
                 onDelete={deleteCurrent}
               />
               <div className="chat-stage">
-              <ChatBackground busy={streaming} />
+              <ChatBackground busy={streamingHere} />
               <div className="messages" ref={scrollerRef} onScroll={handleMessagesScroll}
                    onWheel={pauseFollowOnWheel} onTouchMove={pauseFollowOnTouch}>
+                {historyState === "loading" && (
+                  <div className="history-state" role="status"><span className="spinner small" aria-hidden="true" /> Loading this conversation…</div>
+                )}
+                {historyState === "error" && (
+                  <div className="history-state error" role="alert">
+                    Couldn't load this conversation.{" "}
+                    <button type="button" className="act-btn" onClick={() => openHistory(threadId)}>Try again</button>
+                  </div>
+                )}
                 {messages.map((m, i) => (
                   <Message
                     key={i}
@@ -1913,7 +1930,7 @@ function ChatApp() {
                     onAskAgain={onAskAgain}
                   />
                 ))}
-                {streaming && (
+                {streamingHere && (
                   <div className="msg msg-ai">
                     <BrandMark size={30} />
                     <div className="ai-body">

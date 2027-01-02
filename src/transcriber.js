@@ -177,9 +177,19 @@ export function createStreamingTranscriber({ track, lang = "en-US", onResult, on
       failures = 0;
       captureErrors = 0;
       lastResultAt = Date.now();
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const result = e.results[i];
-        onResult?.(id * 1000 + i, result[0].transcript.trim(), result.isFinal);
+      // Chrome splits an unfinished sentence into a stable and a less certain
+      // result ("what is the capital of" + " Maharashtra") and later merges
+      // them into one. All unfinished results are therefore reported as one,
+      // under the number the finished sentence will have; otherwise the second
+      // piece would be left over and the last words would appear twice.
+      let i = e.resultIndex;
+      while (i > 0 && !e.results[i - 1].isFinal) i--;
+      for (; i < e.results.length && e.results[i].isFinal; i++) {
+        onResult?.(id * 1000 + i, e.results[i][0].transcript.trim(), true);
+      }
+      if (i < e.results.length) {
+        const unfinished = Array.from(e.results).slice(i).map((result) => result[0].transcript).join("");
+        onResult?.(id * 1000 + i, unfinished.trim(), false);
       }
       pendingInterim = !e.results[e.results.length - 1].isFinal;
     };
