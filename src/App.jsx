@@ -863,8 +863,21 @@ function Sources({ content }) {
   );
 }
 
+// A usage limit, not a fault: shown calmly (wording: _error_message in chatbot_backend.py).
+const BUSY_MESSAGE = /^(I need a short break|I've reached my usage limit)/;
+
 function ErrorMessage({ content, restored }) {
   const detail = content.slice(ERROR_PREFIX.length).trim();
+  if (BUSY_MESSAGE.test(detail)) {
+    return (
+      <div className="inline-alert info" role="status">
+        <div>
+          {detail}
+          {restored && <div className="alert-detail">Your message is back in the composer.</div>}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="inline-alert error" role="alert">
       <AlertIcon size={16} />
