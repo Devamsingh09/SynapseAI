@@ -1,9 +1,10 @@
+import hmac
 import re
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile, File, Form
-from fastapi.responses import StreamingResponse
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, UploadFile, File, Form
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from langchain_core.messages import HumanMessage, AIMessage
@@ -385,27 +386,59 @@ async def auth_config():
     return {"google_client_id": google_auth.client_id() or None}
 
 
-@app.post("/auth/google")
-async def google_login(req: GoogleLoginRequest, response: Response):
-    """Sign in or sign up with the ID token from the Google button."""
+async def _google_user(credential: str) -> auth.User:
+    """The account for a Google ID token; HTTPException if it can't be used."""
     if not google_auth.client_id():
         raise HTTPException(status_code=404, detail="Google sign-in isn't available.")
     try:
-        identity = await run_in_pool(google_auth.verify_credential, req.credential, timeout=IO_TIMEOUT_SEC)
+        identity = await run_in_pool(google_auth.verify_credential, credential, timeout=IO_TIMEOUT_SEC)
     except ValueError as exc:
         print(f"[google] sign-in refused: {exc}", flush=True)
         raise HTTPException(status_code=401, detail="Google sign-in didn't work. Please try again.")
     except (google_auth.GoogleUnavailable, asyncio.TimeoutError):
         raise HTTPException(status_code=503, detail="We couldn't reach Google. Please try again in a moment.")
     try:
-        user = auth.user_for_google(identity.sub, identity.email, identity.authoritative)
+        return auth.user_for_google(identity.sub, identity.email, identity.authoritative)
     except auth.GoogleLinkRefused:
         raise HTTPException(
             status_code=409,
             detail="An account with this email already exists. Please sign in with your password.",
         )
+
+
+@app.post("/auth/google")
+async def google_login(req: GoogleLoginRequest, response: Response):
+    """Sign in or sign up with a Google ID token (popup flow)."""
+    user = await _google_user(req.credential)
     auth.set_session_cookie(response, auth.create_access_token(user.id, user.email))
     return _user_payload(user)
+
+
+@app.post("/auth/google/callback")
+async def google_callback(
+    credential: str = Form("", max_length=8192),
+    form_token: str = Form("", alias="g_csrf_token", max_length=512),
+    cookie_token: str = Cookie("", alias="g_csrf_token"),
+):
+    """Google sends the browser here after a same-tab sign-in, so the answer is
+    always a redirect to a page. g_csrf_token is set as a cookie by Google's
+    script on our login page and repeated in the form: it proves the sign-in
+    started there and not on another site."""
+    try:
+        if not cookie_token or not hmac.compare_digest(cookie_token.encode(), form_token.encode()):
+            print("[google] sign-in refused: csrf token missing or different", flush=True)
+            raise HTTPException(status_code=401)
+        user = await _google_user(credential)
+    except HTTPException as exc:
+        return RedirectResponse(f"/login?google_error={exc.status_code}", status_code=303)
+    response = RedirectResponse("/", status_code=303)
+    auth.set_session_cookie(response, auth.create_access_token(user.id, user.email))
+    return response
+
+
+@app.get("/auth/google/callback")
+async def google_callback_opened():
+    return RedirectResponse("/login", status_code=303)
 
 
 @app.post("/auth/logout")

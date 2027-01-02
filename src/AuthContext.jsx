@@ -71,17 +71,6 @@ export function AuthProvider({ children }) {
     []
   );
 
-  // `credential` is the signed ID token from the Google button. Creates the
-  // account on first use.
-  const loginWithGoogle = useCallback(async (credential) => {
-    const data = await apiFetch("/auth/google", {
-      method: "POST",
-      body: JSON.stringify({ credential }),
-    });
-    setUser(data);
-    return data;
-  }, []);
-
   const authConfig = useCallback(() => apiFetch("/auth/config"), []);
 
   const logout = useCallback(async () => {
@@ -129,7 +118,6 @@ export function AuthProvider({ children }) {
     isAuthenticated: !!user,
     login,
     signup,
-    loginWithGoogle,
     authConfig,
     logout,
     forgotPassword,

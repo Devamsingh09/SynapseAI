@@ -17,7 +17,7 @@ OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 @pytest.fixture(autouse=True)
 def google(monkeypatch):
-    monkeypatch.setenv("GOOGLE_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setattr(google_auth, "client_id", lambda: CLIENT_ID)   # not the one in .env
     monkeypatch.setattr(google_auth, "_keys", SimpleNamespace(
         get_signing_key_from_jwt=lambda token: SimpleNamespace(key=GOOGLE_KEY.public_key())))
 
@@ -118,7 +118,7 @@ def test_google_account_has_no_password_until_reset(client, auth_db):
 
 def test_off_without_a_client_id(client, monkeypatch):
     assert client.get("/auth/config").json() == {"google_client_id": CLIENT_ID}
-    monkeypatch.delenv("GOOGLE_CLIENT_ID")
+    monkeypatch.setattr(google_auth, "client_id", lambda: "")
     assert client.get("/auth/config").json() == {"google_client_id": None}
     assert sign_in(client).status_code == 404
 
@@ -139,3 +139,39 @@ def test_old_database_gains_the_column(tmp_path, monkeypatch):
     finally:
         if original is not None: sys.modules["auth"] = original
         else: sys.modules.pop("auth", None)
+
+
+# ── same-tab flow: Google posts a form, the answer is always a redirect ──────
+
+def come_back(client, credential, form="csrf-1", cookie="csrf-1"):
+    headers = {"cookie": f"g_csrf_token={cookie}"} if cookie else {}
+    r = client.post("/auth/google/callback", data={"credential": credential, "g_csrf_token": form},
+                    headers=headers, follow_redirects=False)
+    assert r.status_code == 303
+    return r.headers["location"]
+
+
+def test_same_tab_sign_in_opens_the_app(client):
+    assert come_back(client, token()) == "/"
+    assert client.get("/auth/me").json()["email"] == "me@gmail.com"
+
+
+@pytest.mark.parametrize("csrf", [{"cookie": None}, {"cookie": "other"}, {"form": ""}, {"form": "", "cookie": None},
+                                  {"form": "\u00e9"}])
+def test_same_tab_sign_in_started_elsewhere_is_refused(client, csrf):
+    assert come_back(client, token(), **csrf) == "/login?google_error=401"
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_same_tab_errors_return_to_the_login_page(client, auth_db):
+    assert come_back(client, token(key=OTHER_KEY)) == "/login?google_error=401"
+    assert come_back(client, "") == "/login?google_error=401"
+    user = auth_db.create_user("me@outlook.com", "password123")
+    auth_db.mark_verified(user.id)
+    assert come_back(client, token(email="me@outlook.com")) == "/login?google_error=409"
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_opening_the_callback_address_goes_to_login(client):
+    r = client.get("/auth/google/callback", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
