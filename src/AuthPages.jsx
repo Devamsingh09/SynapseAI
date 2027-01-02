@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "./AuthContext";
+import GoogleButton from "./GoogleButton";
 import { BrandMark, Wordmark } from "./Brand";
 import { EyeIcon, EyeOffIcon, ArrowRightIcon } from "./Icons";
 
@@ -316,6 +317,7 @@ export function LoginPage() {
           Sign in to SynapseAI <ArrowRightIcon size={16} />
         </SubmitButton>
       </form>
+      <GoogleButton text="signin_with" />
       <div className="auth-links">
         New to SynapseAI? <Link to="/signup">Create an account</Link>
       </div>
@@ -365,7 +367,7 @@ export function SignupPage() {
   }
 
   return (
-    <AuthShell title="Create your account" subtitle="Free forever — just an email and password.">
+    <AuthShell title="Create your account" subtitle="Free forever. No card needed.">
       <form className="auth-form" onSubmit={handleSubmit}>
         <TextField
           id="signup-email"
@@ -392,6 +394,7 @@ export function SignupPage() {
         <FieldError>{error}</FieldError>
         <SubmitButton busy={submitting} busyLabel="Creating account…">Create account</SubmitButton>
       </form>
+      <GoogleButton text="signup_with" />
       <div className="auth-links">
         Already have an account? <Link to="/login">Sign in</Link>
       </div>

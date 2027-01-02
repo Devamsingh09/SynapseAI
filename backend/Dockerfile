@@ -23,6 +23,10 @@ RUN pip install --no-cache-dir --upgrade -r requirements.txt
 COPY --chown=user ./voice/download_models.py voice/download_models.py
 RUN python voice/download_models.py /app/models
 
+# Checks the signature of Google sign-in tokens. A separate step so that the
+# large layers above stay cached.
+RUN pip install --no-cache-dir "pyjwt[crypto]"
+
 COPY --chown=user . /app
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860", "--timeout-keep-alive", "120", "--limit-concurrency", "500"]

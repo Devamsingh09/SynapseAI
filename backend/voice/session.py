@@ -60,6 +60,12 @@ class Overlap:
     drop_timer: object = None
 
 
+def _latin_only(text: str) -> bool:
+    """SenseVoice can label unclear audio English and still write Chinese,
+    Japanese or Korean in it ("我 something"); such a transcript is a mishearing."""
+    return all(ord(ch) < 0x250 for ch in text if ch.isalpha())
+
+
 @dataclass
 class UserTurn:
     id: str
@@ -511,7 +517,7 @@ class VoiceSession:
             backup = await self._backup_transcript(audio)
             if self._stale(turn, version):
                 return
-            if backup is not None and backup.language == "en":
+            if backup is not None and backup.language == "en" and _latin_only(backup.text):
                 text = backup.text.strip()
         if not text:
             self._drop_turn(turn, "no-text")

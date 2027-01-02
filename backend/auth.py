@@ -1,5 +1,7 @@
 """
-Self-hosted authentication for Synapse AI — no external auth provider.
+Self-hosted authentication for Synapse AI: email + password, and optionally
+"Sign in with Google" (the Google token is checked in google_auth.py; the
+session is the same cookie either way).
 
 Storage: a dedicated SQLite file (backend/auth.db), separate from the
 LangGraph checkpointer's chatbot.db, so this feature can't interfere with
@@ -122,6 +124,11 @@ def _init_schema() -> None:
         cols = {row[1] for row in _conn.execute("PRAGMA table_info(thread_owners)")}
         if "title" not in cols:
             _conn.execute("ALTER TABLE thread_owners ADD COLUMN title TEXT")
+        # Migration: Google's id for accounts that use "Sign in with Google".
+        cols = {row[1] for row in _conn.execute("PRAGMA table_info(users)")}
+        if "google_sub" not in cols:
+            _conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        _conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub ON users(google_sub)")
         _conn.commit()
 
 
@@ -171,6 +178,47 @@ def create_user(email: str, password: str) -> User:
         except sqlite3.IntegrityError:
             raise ValueError("An account with that email already exists.")
         return User(id=cur.lastrowid, email=email, is_verified=False)
+
+
+NO_PASSWORD = "!"      # matches no password; "Forgot password" can set one
+
+
+class GoogleLinkRefused(Exception):
+    """An account with this email exists and Google can't prove who owns it."""
+
+
+def user_for_google(sub: str, email: str, authoritative: bool) -> User:
+    """The account for a verified Google identity: found by Google's id, else
+    the existing account with the same email, else a new one."""
+    email = email.strip().lower()
+    with _lock:
+        row = _conn.execute("SELECT id, email FROM users WHERE google_sub = ?", (sub,)).fetchone()
+        if row:
+            return User(id=row[0], email=row[1], is_verified=True)
+        row = _conn.execute("SELECT id, is_verified, google_sub FROM users WHERE email = ?", (email,)).fetchone()
+        if row:
+            user_id, verified, linked = row
+            # For other providers' mailboxes Google only knows that the address
+            # was verified once, so the password is still needed.
+            if linked or not authoritative:
+                raise GoogleLinkRefused()
+            if verified:
+                _conn.execute("UPDATE users SET google_sub = ? WHERE id = ?", (sub, user_id))
+            else:
+                # Anyone can sign up with someone else's email. Whoever chose
+                # this password never proved it was theirs: drop it.
+                _conn.execute(
+                    "UPDATE users SET google_sub = ?, is_verified = 1, password_hash = ? WHERE id = ?",
+                    (sub, NO_PASSWORD, user_id),
+                )
+                _conn.execute("DELETE FROM email_otps WHERE user_id = ?", (user_id,))
+        else:
+            user_id = _conn.execute(
+                "INSERT INTO users (email, password_hash, is_verified, created_at, google_sub) VALUES (?, ?, 1, ?, ?)",
+                (email, NO_PASSWORD, datetime.now(timezone.utc).isoformat(), sub),
+            ).lastrowid
+        _conn.commit()
+        return User(id=user_id, email=email, is_verified=True)
 
 
 def get_user_by_email(email: str) -> Optional[dict]:

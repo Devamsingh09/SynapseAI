@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from langchain_core.messages import HumanMessage, AIMessage
 import uuid
 import json
@@ -14,6 +14,7 @@ import asyncio
 import threading
 
 import auth
+import google_auth
 import email_service
 import feedback
 import keepalive
@@ -140,6 +141,10 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(max_length=8192)
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -372,6 +377,35 @@ async def login(req: LoginRequest, response: Response):
     token = auth.create_access_token(user["id"], user["email"])
     auth.set_session_cookie(response, token)
     return {"id": user["id"], "email": user["email"], "is_verified": True}
+
+
+@app.get("/auth/config")
+async def auth_config():
+    """Which sign-in options to show. The client id is public."""
+    return {"google_client_id": google_auth.client_id() or None}
+
+
+@app.post("/auth/google")
+async def google_login(req: GoogleLoginRequest, response: Response):
+    """Sign in or sign up with the ID token from the Google button."""
+    if not google_auth.client_id():
+        raise HTTPException(status_code=404, detail="Google sign-in isn't available.")
+    try:
+        identity = await run_in_pool(google_auth.verify_credential, req.credential, timeout=IO_TIMEOUT_SEC)
+    except ValueError as exc:
+        print(f"[google] sign-in refused: {exc}", flush=True)
+        raise HTTPException(status_code=401, detail="Google sign-in didn't work. Please try again.")
+    except (google_auth.GoogleUnavailable, asyncio.TimeoutError):
+        raise HTTPException(status_code=503, detail="We couldn't reach Google. Please try again in a moment.")
+    try:
+        user = auth.user_for_google(identity.sub, identity.email, identity.authoritative)
+    except auth.GoogleLinkRefused:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists. Please sign in with your password.",
+        )
+    auth.set_session_cookie(response, auth.create_access_token(user.id, user.email))
+    return _user_payload(user)
 
 
 @app.post("/auth/logout")

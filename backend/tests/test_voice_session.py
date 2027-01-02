@@ -776,3 +776,19 @@ async def test_the_assistants_own_stop_is_not_an_interruption():
     await h.ask("how do I end a loop", ["Use break to stop the loop early. ", "Then it ends."])
     await h.stt(50, "stop")
     assert not h.of("cancel")
+
+
+@pytest.mark.parametrize("heard, used", [
+    ("tell me a joke", True), ("what is a café", True),
+    ("我 something", False), ("はい", False), ("그 something", False),
+])
+async def test_backup_transcript_with_foreign_characters_is_not_used(heard, used):
+    emotion = FakeEmotion()
+    analyse = emotion.analyse
+    emotion.analyse = lambda audio: SimpleNamespace(**{**vars(analyse(audio)), "text": heard})
+    h = Harness(emotion=emotion)
+    await h.start()
+    await h.say(None, speech_ms=1500)                  # the browser heard nothing
+    await h.clock.advance(0)
+    await until(lambda: h.of("turn") or h.of("turn.dropped"))
+    assert [e["text"] for e in h.of("turn")] == ([heard] if used else [])

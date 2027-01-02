@@ -311,6 +311,13 @@ a { color: var(--syn-cyan); }
 .text-btn:disabled { color: var(--syn-muted); cursor: default; }
 .text-btn:focus-visible { outline: none; box-shadow: var(--syn-focus-ring); }
 
+/* Google's own button; the row is hidden until Google's script has drawn it. */
+.auth-google { margin-top: 20px; }
+.auth-google[hidden] { display: none; }
+.auth-or { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; font-size: 12px; color: var(--syn-muted); }
+.auth-or::before, .auth-or::after { content: ""; flex: 1; height: 1px; background: var(--syn-border-soft); }
+.auth-google-button { display: flex; justify-content: center; min-height: 44px; color-scheme: light; }
+
 .auth-links { margin-top: 22px; text-align: center; font-size: 13.5px; color: var(--syn-muted); }
 .auth-links a { color: var(--syn-cyan); text-decoration: none; font-weight: 500; border-radius: 4px; }
 .auth-links a:hover { text-decoration: underline; }
